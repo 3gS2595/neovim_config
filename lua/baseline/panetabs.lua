@@ -216,9 +216,9 @@ end
 -- content window to its overlay {win, buf, sig}; `clicks` maps a content
 -- window to the display-column ranges of the tabs its winbar currently shows
 -- (refreshed both by M.winbar and by the overlay redraw).
-local uv = vim.uv
+local frameclock = require('baseline.frameclock')
 local ns = vim.api.nvim_create_namespace('panetabs_tops')
-local ov = { tops = {}, clicks = {}, timer = nil, in_redraw = false }
+local ov = { tops = {}, clicks = {}, in_redraw = false }
 
 -- Winbar component baseline.winbar calls: the tab title row for tagged panes,
 -- else the heart banner. `win` defaults to the current window; baseline.winbar
@@ -485,29 +485,15 @@ local function redraw()
 end
 
 local function schedule()
-  if ov.in_redraw or ov.timer then
+  -- ov.in_redraw: update_tops can fire layout autocmds that re-enter here; the
+  -- running pass captures the final state, so there is nothing to queue.
+  if ov.in_redraw then
     return
   end
-  -- 16ms = a ~60fps cap: fast enough that the tab tops track a live drag in
-  -- lockstep with the panes, while a burst of layout events still coalesces
-  -- into one sig-checked redraw per frame.
-  ov.timer = uv.new_timer()
-  ov.timer:start(
-    16,
-    0,
-    vim.schedule_wrap(function()
-      if ov.timer then
-        ov.timer:stop()
-        pcall(function()
-          ov.timer:close()
-        end)
-        ov.timer = nil
-      end
-      ov.in_redraw = true
-      pcall(redraw)
-      ov.in_redraw = false
-    end)
-  )
+  -- The shared frame clock coalesces the whole layout-event burst into one
+  -- sig-checked redraw per ~60fps frame, in lockstep with the banner hearts on
+  -- the same clock, so the tab tops track a live drag without trailing the panes.
+  frameclock.request('panetabs')
 end
 
 -- Setup ---------------------------------------------------------------------
@@ -523,6 +509,13 @@ end
 
 function M.setup()
   apply_hl()
+  -- in_redraw guards against update_tops' autocmds re-entering schedule() while
+  -- this pass runs (see schedule); the clock itself already serialises frames.
+  frameclock.register('panetabs', function()
+    ov.in_redraw = true
+    pcall(redraw)
+    ov.in_redraw = false
+  end)
 
   -- Every pane needs a free (non-content) row directly ABOVE it for the tab
   -- tops overlay: stacked panes have the blank horizontal-separator row

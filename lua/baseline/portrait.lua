@@ -58,6 +58,11 @@ M.config = {
   -- toward it and renders at most once per tick, always on the latest target -- so it
   -- also bounds the display rate (<MouseMove> fires far faster than a terminal repaints).
   frame_interval = 16, -- ms (~60fps); raise toward 33 if the link is slow
+  -- Paint cadence WHILE a resize burst is in flight. During a drag the head is
+  -- only being re-cropped into the moving box (tracking is paused), so a slower
+  -- rate just trails the box slightly rather than dropping animation frames --
+  -- and it halves the pty escapes that dominate resize cost. 33ms = ~30fps.
+  resize_interval = 33, -- ms
   -- Easing time-constant: how fast the head chases the cursor. Lower = snappier,
   -- higher = floatier. ~70ms reads as natural head inertia without feeling laggy. The
   -- grid is discrete, so easing makes a fast swing GLIDE through the in-between poses
@@ -824,6 +829,8 @@ local function enforce_column()
   -- Size each square to `target`; the tree between them absorbs the remainder. We set
   -- heights directly with equalalways off (so the change stays in this column) and the
   -- tree flexible (winfixheight off) so it -- not some other column -- takes the delta.
+  -- baseline.layout pins its bottom terminal with winfixheight, so the delta also
+  -- can't leak downward out of the top row into that pane.
   if col_h > 0 then
     local ea = vim.o.equalalways
     vim.o.equalalways = false
@@ -940,7 +947,10 @@ local function setup_autocmds()
         return
       end
       queued = true
-      timer:start(math.max(0, ms - (vim.uv.now() - last)), 0, vim.schedule_wrap(function()
+      -- ms may be a function so the interval can change per-call (the resize
+      -- painter runs faster when idle, slower mid-drag).
+      local interval = type(ms) == 'function' and ms() or ms
+      timer:start(math.max(0, interval - (vim.uv.now() - last)), 0, vim.schedule_wrap(function()
         queued = false
         last = vim.uv.now()
         fn()
@@ -954,21 +964,25 @@ local function setup_autocmds()
   -- 16ms = a ~60fps cap on ATTEMPTS; the writer behind kitty_place self-clocks
   -- to what the terminal drains, so a congested link just coalesces frames.
   --
-  -- `wipe`: a terminal resize (VimResized) drops the kitty placements even when
-  -- the squares land back on the same cell geometry, so refresh_square's
-  -- "geometry unchanged" skip would leave the heads invisible until the next
-  -- mouse move -- drop the cached geometry first so every pane truly repaints.
-  -- Border drags (WinResized) never wipe placements, so there the diff skip
-  -- stays: an unrelated WinResized costs nothing, a moved box is one re-crop.
-  local wipe = false
-  local repaint = throttled(16, function()
+  -- This painter is now the BORDER-DRAG path only (WinResized): those never drop
+  -- the kitty placements, so a moved box is one atomic re-crop (kitty_place wraps
+  -- the update in a DEC-2026 synchronised frame). 16ms (~60fps) normally,
+  -- config.resize_interval (~30fps) while a drag is in flight -- pause_tracking
+  -- sets state.resizing BEFORE repaint() runs, so a drag always takes the slower
+  -- path; the 16ms fallback only covers a stray repaint outside a burst.
+  --
+  -- The OS/terminal resize path (VimResized) does NOT come through here: kitty
+  -- drops every placement on a grid resize, and over a saturated pty our repaint
+  -- lands too late to cover the gap, so repainting each tick just flickers the
+  -- heads in and out. Instead that path HOLDS all paints for the burst (see
+  -- `hold` below) and brings the heads back in one clean repaint on settle.
+  local hold = false
+  local repaint = throttled(function()
+    return state.resizing and M.config.resize_interval or 16
+  end, function()
     for _, pane in ipairs(state.panes) do
-      if wipe then
-        pane.sgeo = nil
-      end
       refresh_square(pane)
     end
-    wipe = false
   end)
 
   -- Pause the mouse tracking for the duration of any resize burst: steering the
@@ -1002,11 +1016,24 @@ local function setup_autocmds()
     callback = function(ev)
       if ev.event == 'VimResized' and state.ready then
         pause_tracking()
-        wipe = true
-        repaint()
+        -- Hold: the terminal has already cleared the heads for this tick; don't
+        -- repaint into a grid that keeps dropping them. The settle below brings
+        -- them back once, cleanly, when the drag stops.
+        hold = true
       end
       settle_timer:stop()
-      settle_timer:start(150, 0, vim.schedule_wrap(enforce_column))
+      settle_timer:start(150, 0, vim.schedule_wrap(function()
+        hold = false
+        enforce_column()
+        -- The heads were held (and the terminal dropped their placements) through
+        -- the burst, so their cached geometry may match the final box -- which
+        -- would make enforce_column's refresh_square skip them and leave them
+        -- invisible. Drop the cache first so every pane truly repaints once.
+        for _, pane in ipairs(state.panes) do
+          pane.sgeo = nil
+          refresh_square(pane)
+        end
+      end))
     end,
   })
   -- A user dragging a border (WinResized) only re-crops the heads into their new
@@ -1017,7 +1044,11 @@ local function setup_autocmds()
   api.nvim_create_autocmd('WinResized', {
     group = group,
     callback = function()
-      if state.ready then
+      -- `not hold`: during an OS/terminal resize burst, WinResized fires too
+      -- (window sizes change with the grid), but the heads are held cleared --
+      -- painting here would flicker them back in for one frame before the next
+      -- VimResized tick drops them again. A pure border drag sets no hold.
+      if state.ready and not hold then
         pause_tracking()
         repaint()
       end

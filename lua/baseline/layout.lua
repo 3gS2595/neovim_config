@@ -24,7 +24,7 @@ local splash = require('baseline.splash')
 -- (see plugins/editor.lua) and we no longer size the column to its content, so the
 -- tree keeps this width and never resizes itself. editor.lua reads M.TREE_WIDTH so
 -- there's a single source of truth.
-M.TREE_WIDTH = 31
+M.TREE_WIDTH = 28
 
 -- Remembered window handles and the sizes computed at startup, so :LayoutReset can
 -- restore the startup proportions on demand. Populated by fit_layout_to_fastfetch.
@@ -57,7 +57,17 @@ local function apply_sizes()
   end
   apply_tree_width(s.treecol)
   if vim.api.nvim_win_is_valid(s.bottom) then
-    pcall(vim.api.nvim_win_set_height, s.bottom, s.bottom_height)
+    -- bottom_height was clamped against the screen size AT STARTUP; re-clamp
+    -- against the current vim.o.lines so a shrunken OS window doesn't get a
+    -- bottom pane that squeezes the top row to its minimums.
+    local h = math.max(3, math.min(vim.o.lines - 6, s.bottom_height))
+    pcall(vim.api.nvim_win_set_height, s.bottom, h)
+    -- Pin the height so automatic reflows leave this pane alone: without this,
+    -- Neovim's proportional reflow scales it during an OS-window drag (and
+    -- portrait's enforce_column can steal rows from it), and the snap back to
+    -- bottom_height afterwards reads as the pane jerking. Explicit sets (this
+    -- one, or a user border drag) still work on a winfixheight window.
+    vim.wo[s.bottom].winfixheight = true
   end
 end
 
@@ -288,7 +298,10 @@ function M.setup()
   -- per tick, and re-fitting the panes on every tick fires a WinResized cascade
   -- through every UI module each time -- the main source of resize jerk.
   -- Neovim's own proportional reflow keeps the layout usable while the drag is
-  -- in flight; we snap back to the startup proportions once it settles.
+  -- in flight (the bottom pane sits it out entirely via winfixheight); we snap
+  -- back to the startup proportions once it settles. 100ms deliberately beats
+  -- portrait's 150ms enforce_column settle, so the columns are back at their
+  -- final widths before the squares are re-derived from them.
   local resize_timer = vim.uv.new_timer()
   vim.api.nvim_create_autocmd('VimResized', {
     group = group,
