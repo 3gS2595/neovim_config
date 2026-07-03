@@ -27,3 +27,8 @@
  - default claude and terminal should not show up as tabs on the other.
    - find a way to close this tab without :q
  - handle the case when tabs or panes get mangled and you need to reorganize them and or open missing or close combine extra
+
+
+ - oif too small becomes only claude with adiitional secondary top tab o switch between file/code and claude
+ - tab switching is broken
+ 

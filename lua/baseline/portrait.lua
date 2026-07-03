@@ -35,7 +35,8 @@
 -- is nothing to warm.
 --
 -- KITTY-ONLY. This needs a terminal that speaks the kitty graphics protocol
--- (kitty / Ghostty / WezTerm). If none is detected the panes are left blank.
+-- (kitty / Ghostty / WezTerm). If none is detected the panes are left blank and
+-- the mouse tracking is never wired up, so a plain terminal pays nothing.
 
 local api = vim.api
 local M = {}
@@ -87,6 +88,11 @@ local state = {
   transmitted = false, -- the sheet has been sent to the terminal
   cell = nil, -- {w, h} source pixels per pose, read from the sheet's dimensions
   idle_timer = nil, -- one-shot: fires config.idle_return ms after the last mouse move
+  -- True while a resize burst is in flight: mouse tracking is paused (easers
+  -- stopped, <MouseMove> ignored) and the repaint path just re-crops the pose
+  -- the head entered the resize with. Cleared by a trailing timer once the
+  -- burst settles, which re-syncs the heads to wherever the cursor is now.
+  resizing = false,
   -- Gates the actual paint (not the transmit/sizing) so the heads never appear
   -- mid-startup: kitty images are composited by the TERMINAL, not Neovim, so they
   -- ignore the splash float's stacking order and would bleed through its blank
@@ -142,14 +148,32 @@ end
 
 -- geometry -----------------------------------------------------------------
 
+local banners_mod = nil -- lazy-required once; square_geometry runs per mouse move / repaint
+
 local function square_geometry(pane)
   local pos = api.nvim_win_get_position(pane.square) -- {row, col}, 0-based, editor grid
-  return {
+  local g = {
     row = pos[1],
     col = pos[2],
     width = api.nvim_win_get_width(pane.square),
     height = api.nvim_win_get_height(pane.square),
   }
+  -- banners.lua's left edge frame is a real 1-column window plus a blank
+  -- separator column, so the square WINDOW starts 2 cells in from the screen
+  -- edge. Those cells are blank above the tree's top corner -- stretch the
+  -- DRAW box over them (only when the square really is the column just inside
+  -- the frame) so the head sits snug against the edge instead of floating 2
+  -- cells off it. The frame windows themselves are untouched.
+  if banners_mod == nil then
+    local ok, m = pcall(require, 'baseline.banners')
+    banners_mod = ok and m or false
+  end
+  local oh = (banners_mod and banners_mod.left_overhead) and banners_mod.left_overhead() or 0
+  if oh > 0 and g.col == oh then
+    g.col = 0
+    g.width = g.width + oh
+  end
+  return g
 end
 
 -- mouse -> pose ------------------------------------------------------------
@@ -168,8 +192,13 @@ end
 local function cursor_offset(pane)
   local mp = vim.fn.getmousepos()
   -- Reuse the square geometry cached by enforce_column (refreshed on every layout
-  -- change) rather than re-querying the windowing layer on every mouse-move event.
-  local g = pane.sgeo or square_geometry(pane)
+  -- change) rather than re-querying the windowing layer on every mouse-move event;
+  -- cache a fresh query back for the same reason.
+  local g = pane.sgeo
+  if not g then
+    g = square_geometry(pane)
+    pane.sgeo = g
+  end
   local cx = g.col + g.width / 2
   local cy = g.row + g.height / 2
   -- getmousepos is 1-based and screen-relative; window positions are 0-based
@@ -230,6 +259,93 @@ local function kitty_load()
   kitty.ssh = (vim.env.SSH_CLIENT ~= nil) or (vim.env.SSH_TTY ~= nil)
   kitty.ok = true
   return true
+end
+
+-- graphics writer ------------------------------------------------------------
+--
+-- Every DISPLAY escape goes through one persistent, NON-BLOCKING writer.
+-- image.nvim's helpers.write is wrong for the interactive path on two counts:
+-- over SSH it re-opens and closes the tty file around EVERY escape (three
+-- syscalls of pure overhead per frame), and the write itself BLOCKS -- during a
+-- resize the pty is already saturated by Neovim's own full-screen redraws, so
+-- each head repaint stalled the main loop until the SSH link drained. That
+-- stall, at up to 60 escapes/sec, was why resizing felt dramatically smoother
+-- in terminals without kitty graphics (state.ready=false -> zero escapes).
+--
+-- So: open the terminal once, wrap it in a libuv handle, and keep AT MOST ONE
+-- escape in flight per placement. A new frame for a placement that already has
+-- one queued just replaces it (latest wins), and the next write starts when the
+-- previous one completes -- the paint rate self-clocks to whatever the terminal
+-- actually drains, and congestion drops intermediate poses instead of blocking
+-- or queueing them.
+
+local out = {
+  handle = nil, -- uv tty handle; false = unavailable (fall back to helpers.write)
+  busy = false, -- a write is in flight
+  pending = {}, -- placement id -> latest escape, coalesced while busy
+}
+
+local function writer_open()
+  -- Over SSH prefer the tty image.nvim resolved; /dev/tty covers the local case
+  -- without double-wrapping fd 1 (image.nvim already owns a uv handle on it).
+  local paths = {}
+  if kitty.ssh and kitty.tty then
+    paths[#paths + 1] = kitty.tty
+  end
+  paths[#paths + 1] = '/dev/tty'
+  for _, p in ipairs(paths) do
+    local fd = uv.fs_open(p, 'w', 438)
+    if fd then
+      local ok, h = pcall(uv.new_tty, fd, false)
+      if ok and h then
+        return h
+      end
+      pcall(uv.fs_close, fd)
+    end
+  end
+  local ok, h = pcall(uv.new_tty, 1, false)
+  return (ok and h) and h or false
+end
+
+local pump
+pump = function()
+  if out.busy or not out.handle then
+    return
+  end
+  local key, seq = next(out.pending)
+  if not key then
+    return
+  end
+  out.pending[key] = nil
+  out.busy = true
+  local ok = pcall(out.handle.write, out.handle, seq, function(err)
+    out.busy = false
+    if err then
+      out.handle = false -- writer broke (e.g. EPIPE); fall back from now on
+      return
+    end
+    pump()
+  end)
+  if not ok then
+    out.busy = false
+    out.handle = false
+  end
+end
+
+-- Queue one display escape under `key` (the placement id), newest-wins.
+local function write_frame(key, seq)
+  if out.handle == nil then
+    out.handle = writer_open()
+  end
+  if not out.handle then
+    pcall(kitty.helpers.write, seq, kitty.ssh and kitty.tty or nil, true)
+    return
+  end
+  if kitty.utils and kitty.utils.tmux and kitty.utils.tmux.is_tmux then
+    seq = kitty.utils.tmux.escape(seq) -- helpers.write would do this; we bypass it
+  end
+  out.pending[key] = seq
+  pump()
 end
 
 -- Read a PNG's pixel dimensions straight from its IHDR (bytes 17-24, big-endian),
@@ -296,7 +412,18 @@ local function kitty_transmit(image_id, path)
   end
   -- kitty wants URL-safe base64 (image.nvim maps '-' -> '/' for the same reason).
   payload = vim.base64.encode(payload):gsub('%-', '/')
-  local tty = kitty.ssh and kitty.tty or nil
+  -- The blocking, main-loop-owning writes below are deliberate (see NB above:
+  -- while this loop holds the main thread Neovim cannot splice its own UI bytes
+  -- between chunks). But open the tty ONCE for the whole transmit -- helpers.write
+  -- re-opens and closes it around every 4 KB chunk, which for this sheet over SSH
+  -- was ~750 open/write/close syscall triples. Coalesced display frames still
+  -- queued are dropped first so their bytes can't land inside the PNG.
+  out.pending = {}
+  local sink = (kitty.ssh and kitty.tty) and io.open(kitty.tty, 'w') or nil
+  if sink then
+    sink:setvbuf('full', 65536) -- fewer, bigger writes; close() flushes the tail
+  end
+  local is_tmux = kitty.utils and kitty.utils.tmux and kitty.utils.tmux.is_tmux
   local first = true
   for i = 1, #payload, KITTY_CHUNK do
     local piece = payload:sub(i, i + KITTY_CHUNK - 1):gsub('%s', '')
@@ -316,7 +443,15 @@ local function kitty_transmit(image_id, path)
     else
       control = 'm=' .. more -- continuation chunks carry only the more-data flag
     end
-    pcall(kitty.helpers.write, '\27_G' .. control .. ';' .. piece .. '\27\\', tty, true)
+    local seq = '\27_G' .. control .. ';' .. piece .. '\27\\'
+    if sink then
+      sink:write(is_tmux and kitty.utils.tmux.escape(seq) or seq)
+    else
+      pcall(kitty.helpers.write, seq, nil, true) -- local: image.nvim's resident uv stdout
+    end
+  end
+  if sink then
+    sink:close()
   end
   return true
 end
@@ -387,7 +522,7 @@ function M.kitty_place(image_id, placement_id, src, dst, zindex)
     .. ESC .. '[' .. y .. ';' .. x .. 'H' -- park over the box (absolute, 1-based)
     .. ESC .. '_G' .. table.concat(keys, ',') .. ESC .. '\\' -- the display escape
     .. ESC .. '8' .. ESC .. '[?2026l' -- DEC restore cursor, sync off
-  pcall(kitty.helpers.write, seq, kitty.ssh and kitty.tty or nil, true)
+  write_frame(placement_id, seq) -- non-blocking; a still-queued older frame for this placement is dropped
 end
 
 -- Delete a single placement (d=i keeps the image data resident; uppercase would free
@@ -397,7 +532,9 @@ function M.kitty_remove(image_id, placement_id)
     return
   end
   local seq = '\27_Ga=d,d=i,i=' .. image_id .. ',p=' .. placement_id .. ',q=2\27\\'
-  pcall(kitty.helpers.write, seq, kitty.ssh and kitty.tty or nil, true)
+  -- Same writer key as kitty_place: the delete REPLACES any still-queued frame
+  -- for this placement, so a coalesced stale pose can't repaint a removed head.
+  write_frame(placement_id, seq)
 end
 
 -- The file-tree window sandwiched between the two portrait heads, or nil if the
@@ -414,7 +551,11 @@ end
 -- The head sits BELOW text (zindex -1) and its pane is a blank scratch buffer, so it
 -- shows through.
 local function kitty_show(pane, yi, pi)
-  local g = pane.sgeo or square_geometry(pane)
+  local g = pane.sgeo
+  if not g then
+    g = square_geometry(pane)
+    pane.sgeo = g -- cache back; this runs per pose change
+  end
   local cw, ch = state.cell[1], state.cell[2]
   M.kitty_place(
     M.config.image_id,
@@ -430,6 +571,7 @@ end
 -- resize, since transmits are size-free.
 local function kitty_clear()
   if kitty and kitty.ok then
+    out.pending = {} -- drop coalesced frames: they'd repaint heads we just deleted
     pcall(kitty.helpers.write_graphics, { action = kitty.codes.control.action.delete, display_delete = 'A', quiet = 2 })
   end
   state.transmitted = false
@@ -493,6 +635,16 @@ local function cell(x, steps)
   return math.max(0, math.min(steps - 1, math.floor(x + 0.5)))
 end
 
+-- Set a {a,b} pair in place, allocating only the first time, so the per-tick and
+-- per-mouse-move paths don't churn a fresh table per event for the GC.
+local function set2(t, a, b)
+  if t then
+    t[1], t[2] = a, b
+    return t
+  end
+  return { a, b }
+end
+
 local stop_ease -- fwd decl (ease_tick stops the pane's timer once settled)
 
 local function ease_tick(pane)
@@ -509,10 +661,10 @@ local function ease_tick(pane)
   if settled then
     cy, cp = pane.target[1], pane.target[2]
   end
-  pane.cur = { cy, cp }
+  pane.cur[1], pane.cur[2] = cy, cp
   local yi, pi = cell(cy, M.config.yaw_steps), cell(cp, M.config.pitch_steps)
   if not pane.pose or pane.pose[1] ~= yi or pane.pose[2] ~= pi then
-    pane.pose = { yi, pi }
+    pane.pose = set2(pane.pose, yi, pi)
     M.render_pose(pane, yi, pi)
   end
   if settled then
@@ -544,14 +696,14 @@ end
 -- cursor doesn't leave the heads frozen mid-glance. Reuses the same target/easer path
 -- as a real move, so the return swing is eased identically.
 local function face_forward()
-  if not state.active then
-    return
+  if not state.active or state.resizing then
+    return -- paused: idle return would restart an easer mid-resize
   end
   local cy = (M.config.yaw_steps - 1) / 2
   local cp = (M.config.pitch_steps - 1) / 2
   for _, pane in ipairs(state.panes) do
     if pane.square and api.nvim_win_is_valid(pane.square) then
-      pane.target = { cy, cp }
+      pane.target = set2(pane.target, cy, cp)
       if not pane.cur then
         pane.cur = { cy, cp }
       end
@@ -574,13 +726,13 @@ end
 -- Live mouse feed -- cheap. For each pane, just point its target at the cursor and let
 -- its easer run; the timers bound the render rate, so the event itself needs no throttle.
 local function on_mouse()
-  if not state.active then
-    return
+  if not state.active or state.resizing then
+    return -- mid-resize: the head holds its pose; pause_tracking resumes us
   end
   for _, pane in ipairs(state.panes) do
     if pane.square and api.nvim_win_is_valid(pane.square) then
       local ty, tp = target_for_cursor(pane)
-      pane.target = { ty, tp }
+      pane.target = set2(pane.target, ty, tp)
       if not pane.cur then
         pane.cur = { ty, tp } -- first ever sample: start at the target, no opening swing
       end
@@ -652,8 +804,10 @@ local function enforce_column()
     return
   end
 
-  -- All windows in the column share a width; derive the square target from it.
-  local w = api.nvim_win_get_width(panes[1].square)
+  -- All windows in the column share a width; derive the square target from the
+  -- DRAWN width (square_geometry stretches the box over the left edge frame's
+  -- chrome columns), so the head stays a true visual square once extended.
+  local w = square_geometry(panes[1]).width
   local target = math.max(3, math.floor(w / M.config.cell_aspect + 0.5))
 
   -- Total column height = tree + all squares. Cap each square so the tree keeps its
@@ -764,22 +918,109 @@ local function setup_autocmds()
   -- intentionally NOT here: it fires on every border drag, and re-squaring there
   -- would fight the user's manual resize. WinScrolled is also excluded -- it fires
   -- on every scroll and never moves the squares.
+  -- Resize handling, in two tiers:
+  --
+  --  * KEEP THE HEADS PAINTED, cheaply, while a resize is in flight. The sheet
+  --    stays resident in the terminal across resizes (transmits are size-free),
+  --    so re-showing the CURRENT pose into the CURRENT box is one tiny display
+  --    escape per pane -- no re-transmit, no easing, no window sizing.
+  --  * RE-SQUARE only once the burst settles. enforce_column forces window
+  --    heights, and every forced height fires a WinResized cascade through the
+  --    other UI modules -- doing that per drag tick is what made resizing jerky.
+  local settle_timer = vim.uv.new_timer()
+
+  -- Leading + trailing throttle: the first event fires immediately (the head
+  -- never blinks out), the burst coalesces to one run per `ms`, and one more
+  -- run always lands after the last event so the final geometry stays painted.
+  local function throttled(ms, fn)
+    local timer = vim.uv.new_timer()
+    local last, queued = 0, false
+    return function()
+      if queued then
+        return
+      end
+      queued = true
+      timer:start(math.max(0, ms - (vim.uv.now() - last)), 0, vim.schedule_wrap(function()
+        queued = false
+        last = vim.uv.now()
+        fn()
+      end))
+    end
+  end
+
+  -- ONE throttled painter serves both resize tiers -- with two independent
+  -- throttles (as before) a terminal resize fired the VimResized AND WinResized
+  -- pipelines, whose timers could land paints back to back (~120/sec attempted).
+  -- 16ms = a ~60fps cap on ATTEMPTS; the writer behind kitty_place self-clocks
+  -- to what the terminal drains, so a congested link just coalesces frames.
+  --
+  -- `wipe`: a terminal resize (VimResized) drops the kitty placements even when
+  -- the squares land back on the same cell geometry, so refresh_square's
+  -- "geometry unchanged" skip would leave the heads invisible until the next
+  -- mouse move -- drop the cached geometry first so every pane truly repaints.
+  -- Border drags (WinResized) never wipe placements, so there the diff skip
+  -- stays: an unrelated WinResized costs nothing, a moved box is one re-crop.
+  local wipe = false
+  local repaint = throttled(16, function()
+    for _, pane in ipairs(state.panes) do
+      if wipe then
+        pane.sgeo = nil
+      end
+      refresh_square(pane)
+    end
+    wipe = false
+  end)
+
+  -- Pause the mouse tracking for the duration of any resize burst: steering the
+  -- head is pointless while the layout is in flux, and a border drag delivers
+  -- <MouseMove> alongside every WinResized, so the easers would emit pose-change
+  -- frames that compete with the grid repaints for the same link. While paused,
+  -- `repaint` above just keeps re-cropping the pose the head ENTERED the resize
+  -- with; the trailing timer then resumes tracking from wherever the cursor
+  -- actually ended up. 200ms sits past the 150ms enforce_column settle, so the
+  -- resume retargets against the final geometry, not a mid-reflow one.
+  local resume_timer = vim.uv.new_timer()
+  local function pause_tracking()
+    if not state.resizing then
+      state.resizing = true
+      if state.idle_timer then
+        state.idle_timer:stop() -- no drifting back to centre mid-resize either
+      end
+      for _, pane in ipairs(state.panes) do
+        stop_ease(pane)
+      end
+    end
+    resume_timer:stop()
+    resume_timer:start(200, 0, vim.schedule_wrap(function()
+      state.resizing = false
+      on_mouse() -- re-sync: point the heads at the cursor's current position
+    end))
+  end
+
   api.nvim_create_autocmd({ 'VimResized', 'WinClosed', 'TabEnter' }, {
     group = group,
-    callback = function()
-      vim.schedule(enforce_column)
+    callback = function(ev)
+      if ev.event == 'VimResized' and state.ready then
+        pause_tracking()
+        wipe = true
+        repaint()
+      end
+      settle_timer:stop()
+      settle_timer:start(150, 0, vim.schedule_wrap(enforce_column))
     end,
   })
-  -- A user dragging a border (WinResized) only re-crops the heads into their new boxes;
-  -- it never forces a height, so manual resizing is respected.
+  -- A user dragging a border (WinResized) only re-crops the heads into their new
+  -- boxes; it never forces a height, so manual resizing is respected. Gated on
+  -- state.ready: without kitty graphics there is nothing to paint, so resizes in
+  -- a plain terminal skip portrait entirely (enforce_column above still shapes
+  -- the column on settle).
   api.nvim_create_autocmd('WinResized', {
     group = group,
     callback = function()
-      vim.schedule(function()
-        for _, pane in ipairs(state.panes) do
-          refresh_square(pane)
-        end
-      end)
+      if state.ready then
+        pause_tracking()
+        repaint()
+      end
     end,
   })
   -- Reopen the reveal gate once the startup splash overlay is gone, painting every
@@ -794,9 +1035,15 @@ local function setup_autocmds()
     end,
   })
 
-  -- Live mouse tracking. mousemoveevent makes the UI deliver <MouseMove>; the map
-  -- is cheap (compute pose, compare, maybe one escape per pane) so firing on every
-  -- motion is fine. Mapped across modes since the event arrives in whatever mode is active.
+end
+
+-- Live mouse tracking, wired only once a kitty graphics terminal is CONFIRMED
+-- (attach_column's detect callback): without one there is no head to steer, so a
+-- plain terminal never pays for mousemoveevent delivery or the easer timers
+-- behind it. mousemoveevent makes the UI deliver <MouseMove>; the map is cheap
+-- (compute pose, compare, maybe one escape per pane) so firing on every motion
+-- is fine. Mapped across modes since the event arrives in whatever mode is active.
+local function setup_mouse()
   vim.o.mousemoveevent = true
   -- Plain (non-expr) map: the function runs and the key is consumed, so nothing is
   -- typed. (An <expr> map returning '<Nop>' literally inserted "<Nop>".)
@@ -832,6 +1079,9 @@ local function attach_column()
     detect_kitty(function(ok)
       state.ready = ok
       state.active = true
+      if ok then
+        setup_mouse() -- heads exist: start steering them with the cursor
+      end
       enforce_column() -- sizes the squares and shows the first pose on each (if ready)
       if not ok then
         vim.notify('[portrait] no kitty graphics protocol detected; panes left blank', vim.log.levels.WARN)

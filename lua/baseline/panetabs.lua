@@ -488,9 +488,12 @@ local function schedule()
   if ov.in_redraw or ov.timer then
     return
   end
+  -- 16ms = a ~60fps cap: fast enough that the tab tops track a live drag in
+  -- lockstep with the panes, while a burst of layout events still coalesces
+  -- into one sig-checked redraw per frame.
   ov.timer = uv.new_timer()
   ov.timer:start(
-    40,
+    16,
     0,
     vim.schedule_wrap(function()
       if ov.timer then

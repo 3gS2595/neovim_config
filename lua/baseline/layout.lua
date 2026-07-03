@@ -277,8 +277,31 @@ function M.setup()
     desc = 'Reset pane sizes to the startup layout defaults',
   })
 
+  local group = vim.api.nvim_create_augroup('StartupLayout', { clear = true })
+
+  -- Terminal window resized: re-apply the startup proportions so Claude absorbs
+  -- the width change and the tree/bottom panes keep their fixed sizes. Guarded
+  -- directly on layout_state (not M.reset) so a plain `nvim <file>` session with
+  -- no startup layout doesn't warn on every resize.
+  --
+  -- Debounced to the END of the resize: an OS window drag fires VimResized once
+  -- per tick, and re-fitting the panes on every tick fires a WinResized cascade
+  -- through every UI module each time -- the main source of resize jerk.
+  -- Neovim's own proportional reflow keeps the layout usable while the drag is
+  -- in flight; we snap back to the startup proportions once it settles.
+  local resize_timer = vim.uv.new_timer()
+  vim.api.nvim_create_autocmd('VimResized', {
+    group = group,
+    callback = function()
+      if layout_state then
+        resize_timer:stop()
+        resize_timer:start(100, 0, vim.schedule_wrap(apply_sizes))
+      end
+    end,
+  })
+
   vim.api.nvim_create_autocmd('VimEnter', {
-    group = vim.api.nvim_create_augroup('StartupLayout', { clear = true }),
+    group = group,
     callback = function()
       if vim.fn.argc() > 0 then
         -- Opened with file(s): keep the plain side-panel tree, no splash.
