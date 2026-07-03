@@ -1,79 +1,41 @@
--- ASCII-art "banner" separators between panes.
+-- Heart separators between panes: every divider is one repeated glyph.
 --
--- Every banner is made of four independently-customizable parts:
---
---     start  ->  filler filler ... filler  ->  middle  ->  filler ... filler  ->  end
---     (static)         (repeats to fill)      (centerpiece)   (repeats to fill)   (static)
---
---   * Horizontal dividers (pane tops) -> the parts laid left-to-right, filling
---     the window width, rendered on the native winbar (baseline.winbar calls
---     M.winbar() via baseline.panetabs' own fallback).
---   * Vertical separators (side-by-side panes) -> the SAME four parts stacked
---     top-to-bottom. 'fillchars' only paints one cell, so there is no native
---     way to do this; instead we draw a 1-column floating window over each
---     separator (the "overlay" below). This is a hack: the floats are
---     repositioned on every layout change, and row alignment vs the winbar may
---     need a nudge via v_row_offset / v_height_offset. Toggle with :BannerVSep.
---
--- >>> TO CHANGE THE PATTERN, edit M.config just below. <<<
---   Horizontal parts are strings (h_start/h_filler/h_middle/h_end).
---   Vertical parts are lists of single-cell glyphs, one per row
---   (v_top/v_filler/v_middle/v_bot). Set a part to '' or {} to omit it.
+--   * Horizontal dividers (pane tops) -> ' ♡ ' tiled across the window width,
+--     rendered on the native winbar (baseline.winbar calls M.winbar() via
+--     baseline.panetabs' own fallback).
+--   * Vertical separators (side-by-side panes) -> a column of hearts.
+--     'fillchars' only paints one cell, so there is no native way to do this;
+--     instead a 1-column floating window is drawn over each separator column
+--     and repositioned on every layout change. Toggle with :BannerVSep.
+--   * Outer frame -> real 1-column edge windows on the left/right screen
+--     edges, plus a heart cap over the file-tree box (see the edge section).
 
 local api = vim.api
 local M = {}
 
 M.config = {
-  -- Horizontal banner parts (strings).
-  h_start = ' ♡ ',
-  h_middle = ' ♡ ', -- centerpiece, kept in the middle ('' to omit)
-  h_filler = ' ♡ ', -- repeated on both sides of the centerpiece
-  h_end = ':⋆ .⋆',
+  heart = '♡',
   -- Columns kept free for the winbar's own sections when filling the banner.
   reserve = 30,
-
-  -- Vertical banner parts (lists; each entry MUST be a single display cell,
-  -- because a 1-column float clips wider glyphs).
-  v_top = {'♡' }, -- static top sequence
-  v_filler ={'♡'}, -- repeated above and below the centerpiece
-  v_middle = {'♡'}, -- centerpiece, centered vertically ({} to omit)
-  v_bot = {'♡'}, -- static bottom sequence
-  -- Single glyph for the NATIVE vertical line when the overlay is off (fallback).
-  v_glyph = '⋆',
-  -- Manual alignment nudges if the overlay sits a row off from the separator.
-  v_row_offset = 0,
-  v_height_offset = 0,
-
   -- Draw an outer heart frame on the window-facing pane edges (left column,
   -- right column, bottom row) so every edge pane closes into a rectangle. The
   -- top is left to the tab/banner row, which already caps the top panes.
   border = true,
-
   -- Foreground colour for everything.
   fg = '#ff5f87',
 }
 
-local function dw(s)
-  return vim.fn.strdisplaywidth(s)
-end
-
--- Build a horizontal banner that fits within `width` display columns: static
--- start/end, the centerpiece kept in the middle, filler repeated on each side.
+-- Horizontal banner: ' ♡ ' tiled to fit `width` display columns. Memoized --
+-- winbar expressions are re-evaluated constantly and the same few pane widths
+-- recur (config.heart is fixed for the session, so the cache never staled).
+local build_cache = {}
 function M.build(width)
-  local c = M.config
-  local sw, ew, mw, fw = dw(c.h_start), dw(c.h_end), dw(c.h_middle), dw(c.h_filler)
-  local avail = width - sw - ew - mw
-  if avail < 0 then
-    -- Not even room for the fixed parts: show the start if it fits, else nothing.
-    return width >= sw and c.h_start or ''
+  local line = build_cache[width]
+  if not line then
+    line = width >= 3 and string.rep(' ' .. M.config.heart .. ' ', math.floor(width / 3)) or ''
+    build_cache[width] = line
   end
-  local reps = fw > 0 and math.floor(avail / fw) or 0
-  local left = math.floor(reps / 2)
-  return c.h_start
-    .. string.rep(c.h_filler, left)
-    .. c.h_middle
-    .. string.rep(c.h_filler, reps - left)
-    .. c.h_end
+  return line
 end
 
 -- Winbar fallback for untagged panes (baseline.panetabs.winbar): fill `win`
@@ -86,111 +48,97 @@ function M.winbar(win)
 end
 
 -- ---------------------------------------------------------------------------
--- Vertical overlay
+-- Overlay floats (vertical separators + horizontal heart rows)
 -- ---------------------------------------------------------------------------
 
 -- `busy` guards against the WinClosed events our own teardown fires; `pending`
--- coalesces bursts of layout events into a single scheduled redraw.
-local overlay = { enabled = true, wins = {}, busy = false, pending = false }
+-- coalesces bursts of layout events into a single scheduled redraw. `pool`
+-- holds the overlay floats, reused across redraws: `used` counts how many the
+-- current redraw has claimed, and anything beyond it is closed afterwards.
+local overlay = { enabled = true, pool = {}, used = 0, busy = false, pending = false }
 
--- Build the column of glyphs for a separator `height` rows tall: static top and
--- bottom, the centerpiece centered, filler cycled to fill the space between.
-local function vsep_lines(height)
-  local c = M.config
-  local lines = {}
-  local function emit(list)
-    for _, g in ipairs(list) do
-      lines[#lines + 1] = g
+-- Heart fill for a float: a column of single hearts when it is 1 column wide,
+-- otherwise a '♡ ' tiled row (the horizontal window-edge / tree-cap rows).
+local function heart_lines(width, height)
+  if width == 1 then
+    local lines = {}
+    for i = 1, height do
+      lines[i] = M.config.heart
     end
+    return lines
   end
-  local fill_rows = math.max(0, height - #c.v_top - #c.v_middle - #c.v_bot)
-  local left = math.floor(fill_rows / 2)
-  local function emit_filler(n)
-    for i = 0, n - 1 do
-      lines[#lines + 1] = c.v_filler[(i % #c.v_filler) + 1]
-    end
-  end
-
-  emit(c.v_top)
-  if #c.v_filler > 0 then
-    emit_filler(left)
-  end
-  emit(c.v_middle)
-  if #c.v_filler > 0 then
-    emit_filler(fill_rows - left)
-  end
-  emit(c.v_bot)
-
-  while #lines > height do -- tiny windows: drop the overflow tail
-    table.remove(lines)
-  end
-  return lines
-end
-
-local function clear_overlay()
-  for _, w in ipairs(overlay.wins) do
-    if api.nvim_win_is_valid(w) then
-      pcall(api.nvim_win_close, w, true)
-    end
-  end
-  overlay.wins = {}
-end
-
-local function draw_one(row, col, height, zindex)
-  if height < 1 then
-    return
-  end
-  local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = 'wipe'
-  api.nvim_buf_set_lines(buf, 0, -1, false, vsep_lines(height))
-  local ok, win = pcall(api.nvim_open_win, buf, false, {
-    relative = 'editor',
-    row = row,
-    col = col,
-    width = 1,
-    height = height,
-    focusable = false,
-    -- 30 keeps separators below typical plugin floats (telescope/noice) so those
-    -- cover us; a junction float is bumped to 36 (just above the pane-tab overlay
-    -- at 35) so its heart wins at the crossing column. Both stay below plugins.
-    zindex = zindex or 30,
-    style = 'minimal',
-    noautocmd = true, -- creating the float must not retrigger our own redraw
-  })
-  if ok then
-    vim.wo[win].winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
-    overlay.wins[#overlay.wins + 1] = win
-  end
-end
-
--- A horizontal heart-fill row (the bottom window-edge border): '♡ ' tiled to
--- `width` display columns, drawn as a 1-row float -- the horizontal counterpart
--- of draw_one. The verticals (solid hearts) cross it at the corners.
-local function draw_hrow(row, col, width, zindex)
-  if width < 1 then
-    return
-  end
-  local line = string.rep('♡ ', math.floor(width / 2))
+  local line = string.rep(M.config.heart .. ' ', math.floor(width / 2))
   if width % 2 == 1 then
-    line = line .. '♡'
+    line = line .. M.config.heart
+  end
+  return { line }
+end
+
+-- Claim the next pooled float and shape it to the given rectangle, creating
+-- one only when the pool runs dry. On the common no-op relayout every float
+-- matches its previous signature and nothing is touched at all; a moved
+-- separator is repositioned in place instead of destroyed and recreated.
+-- zindex: 30 keeps separators below typical plugin floats (telescope/noice) so
+-- those cover us; junction floats pass 36 (just above the pane-tab overlay at
+-- 35) so their heart wins at the crossing column. Both stay below plugins.
+local function draw(row, col, width, height, zindex)
+  if width < 1 or height < 1 then
+    return
+  end
+  local sig = row .. ':' .. col .. ':' .. width .. ':' .. height .. ':' .. zindex
+  local n = overlay.used + 1
+  local slot = overlay.pool[n]
+  if slot and not api.nvim_win_is_valid(slot.win) then
+    slot = nil
+  end
+  if slot then
+    overlay.used = n
+    if slot.sig == sig then
+      return
+    end
+    if slot.dims ~= width .. 'x' .. height then
+      api.nvim_buf_set_lines(slot.buf, 0, -1, false, heart_lines(width, height))
+    end
+    api.nvim_win_set_config(slot.win, {
+      relative = 'editor',
+      row = row,
+      col = col,
+      width = width,
+      height = height,
+      zindex = zindex,
+    })
+    slot.sig, slot.dims = sig, width .. 'x' .. height
+    return
   end
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = 'wipe'
-  api.nvim_buf_set_lines(buf, 0, -1, false, { line })
+  api.nvim_buf_set_lines(buf, 0, -1, false, heart_lines(width, height))
   local ok, win = pcall(api.nvim_open_win, buf, false, {
     relative = 'editor',
     row = row,
     col = col,
     width = width,
-    height = 1,
+    height = height,
     focusable = false,
-    zindex = zindex or 36,
+    zindex = zindex,
     style = 'minimal',
-    noautocmd = true,
+    noautocmd = true, -- creating the float must not retrigger our own redraw
   })
   if ok then
     vim.wo[win].winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
-    overlay.wins[#overlay.wins + 1] = win
+    overlay.used = n
+    overlay.pool[n] = { win = win, buf = buf, sig = sig, dims = width .. 'x' .. height }
+  end
+end
+
+-- Close every pooled float the current redraw did not claim.
+local function trim_pool()
+  for i = overlay.used + 1, #overlay.pool do
+    local slot = overlay.pool[i]
+    if slot and api.nvim_win_is_valid(slot.win) then
+      pcall(api.nvim_win_close, slot.win, true)
+    end
+    overlay.pool[i] = nil
   end
 end
 
@@ -201,22 +149,17 @@ end
 -- The outer frame used to be two 1-column floats at column 0 and the last
 -- column -- but the screen edges have no reserved column (unlike the interior
 -- separators, which sit on columns Neovim reserves between windows), so those
--- floats COVERED pane content: the first column of the leftmost panes and the
--- last column of the rightmost (Claude) pane. Same class of bug as the tab row
--- that covered buffer line 1, and the same cure: give the frame REAL cells.
--- Each edge is a genuine width-1 window (top-level split, winfixwidth) showing
--- a column of hearts, so pane content truly starts inside the frame. The
--- separator column Neovim adds between an edge window and its neighbour is
--- left blank (fillchars vert=' ', and the vsep loop skips it) -- a deliberate
--- 1-column breathing gap between frame and content. Bonus: a real window sits
--- BESIDE the kitty portrait panes instead of floating OVER them, so the left
--- frame no longer needs to skip the portrait rows and is continuous for the
--- first time.
+-- floats COVERED pane content. Each edge is instead a genuine width-1 window
+-- (top-level split, winfixwidth) showing a column of hearts, so pane content
+-- truly starts inside the frame. The separator column Neovim adds between an
+-- edge window and its neighbour is left blank (fillchars vert=' ', and the
+-- vsep loop skips it) -- a deliberate 1-column breathing gap between frame and
+-- content. Bonus: a real window sits BESIDE the kitty portrait panes instead
+-- of floating OVER them, so the left frame is continuous.
 local edge = { left = nil, right = nil }
 
 local function is_edge(win)
-  local ok, tag = pcall(api.nvim_win_get_var, win, 'banner_edge')
-  return ok and tag == true
+  return win == edge.left or win == edge.right
 end
 
 local function destroy_edge(side)
@@ -246,14 +189,14 @@ local function paint_left_edge(from)
   local buf = api.nvim_win_get_buf(win)
   local lines = {}
   for i = 1, 500 do
-    lines[i] = i < from and '' or '♡'
+    lines[i] = i < from and '' or M.config.heart
   end
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
   -- Full column (no tree to stop at): the winbar row is the top corner heart,
   -- like the right edge. Otherwise blank -- the portrait sits above the seam.
-  vim.wo[win].winbar = from <= 1 and '%#BannerVSep#♡' or ' '
+  vim.wo[win].winbar = from <= 1 and '%#BannerVSep#' .. M.config.heart or ' '
   edge.left_from = from
 end
 
@@ -269,7 +212,7 @@ local function make_edge(side)
   vim.bo[buf].swapfile = false
   local hearts = {}
   for i = 1, 500 do -- far more rows than any screen; EOB '~' never shows
-    hearts[i] = '♡'
+    hearts[i] = M.config.heart
   end
   api.nvim_buf_set_lines(buf, 0, -1, false, hearts)
   vim.bo[buf].modifiable = false
@@ -284,7 +227,6 @@ local function make_edge(side)
   if not ok then
     return nil
   end
-  api.nvim_win_set_var(win, 'banner_edge', true)
   local wo = vim.wo[win]
   wo.winfixwidth = true
   -- 'winbar' is global-local: an empty LOCAL value falls back to the global
@@ -294,7 +236,7 @@ local function make_edge(side)
   -- the tab rows' heart-fill line; the left edge keeps it blank so the
   -- portrait above the tree gets no border (paint_left_edge swaps the heart
   -- in when the column runs full height with no tree to stop at).
-  wo.winbar = side == 'right' and '%#BannerVSep#♡' or ' '
+  wo.winbar = side == 'right' and '%#BannerVSep#' .. M.config.heart or ' '
   wo.winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
   wo.number = false
   wo.relativenumber = false
@@ -349,27 +291,43 @@ function M.edge_overhead()
   return 0
 end
 
+-- Chrome columns LEFT of the first content column: the left heart edge window
+-- plus the blank separator (breathing-gap) column beside it. baseline.portrait
+-- stretches its kitty draw box over these -- they are blank above the tree's
+-- top corner -- so the head sits flush against the screen edge.
+function M.left_overhead()
+  if overlay.enabled and M.config.border then
+    return 2
+  end
+  return 0
+end
+
+-- ---------------------------------------------------------------------------
+-- Redraw
+-- ---------------------------------------------------------------------------
+
 local function redraw()
   overlay.busy = true
-  clear_overlay()
+  overlay.used = 0
   if overlay.enabled then
     -- pcall: creating a split fires WinNew synchronously, and a third-party
     -- handler that errors must not leave overlay.busy stuck.
     pcall(ensure_edges)
-    local c = M.config
 
-    -- Snapshot every non-floating window's rectangle up front, so a separator can
-    -- tell what sits directly BELOW its bottom edge: a wider pane spanning ACROSS
-    -- its column (a horizontal divider it should meet), versus just the next pane
-    -- stacked in the same column (whose own separator already continues the line).
-    local rects = {}
+    -- Snapshot every non-floating, non-edge window ONCE; every pass below
+    -- (separators, portrait skip-rows, tree box) works off this table instead
+    -- of re-walking the window list and re-querying the API.
+    local wins = {}
     for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-      if api.nvim_win_is_valid(win) and api.nvim_win_get_config(win).relative == '' and not is_edge(win) then
+      if api.nvim_win_get_config(win).relative == '' and not is_edge(win) then
         local pos = api.nvim_win_get_position(win)
-        rects[#rects + 1] = {
+        wins[#wins + 1] = {
           top = pos[1],
           left = pos[2],
           width = api.nvim_win_get_width(win),
+          height = api.nvim_win_get_height(win),
+          has_winbar = api.nvim_get_option_value('winbar', { win = win }) ~= '',
+          ft = vim.bo[api.nvim_win_get_buf(win)].filetype,
         }
       end
     end
@@ -382,7 +340,7 @@ local function redraw()
     -- separator, so return nil for it (and for the screen edge).
     local function pane_below(row, col)
       local best
-      for _, r in ipairs(rects) do
+      for _, r in ipairs(wins) do
         if r.top > row and r.left <= col and col <= r.left + r.width then
           if not best or r.top < best.top then
             best = r
@@ -396,55 +354,45 @@ local function redraw()
     end
 
     -- The separator columns beside the edge windows stay BLANK (the breathing
-    -- gap between frame and content): skip the edge windows themselves (left
-    -- gap) and any separator whose right-hand neighbour is the right edge
-    -- window (right gap).
+    -- gap between frame and content): the edge windows are already excluded
+    -- from `wins` (left gap), and any separator whose right-hand neighbour is
+    -- the right edge window is skipped (right gap).
     local rgap = edge.right
       and api.nvim_win_is_valid(edge.right)
       and api.nvim_win_get_position(edge.right)[2] - 1
-    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-      if api.nvim_win_is_valid(win) and api.nvim_win_get_config(win).relative == '' and not is_edge(win) then
-        local pos = api.nvim_win_get_position(win)
-        local col = pos[2] + api.nvim_win_get_width(win)
-        -- Only windows with a neighbour to the right have a separator.
-        if col < vim.o.columns and col ~= rgap then
-          -- pos[1] is the window's TOP row -- already the winbar row when the
-          -- window has a winbar (text sits one below), so the separator starts
-          -- right there. The old code subtracted a row here on the assumption
-          -- pos[1] was the text row; that drew every winbar pane a row too high
-          -- (onto the tabline) and a row short at the bottom, and misaligned it
-          -- against winbar-less panes like the file tree.
-          local top = pos[1]
-          local height = api.nvim_win_get_height(win)
-          if api.nvim_get_option_value('winbar', { win = win }) ~= '' then
-            height = height + 1 -- cover the winbar row above the text
-          end
-          -- Stop above a global statusline (laststatus=3): nvim_win_get_height
-          -- doesn't subtract it, so a bottom-band pane would otherwise spill a
-          -- glyph onto the statusline row.
-          local last = vim.o.lines - 1 - (vim.o.laststatus == 3 and 1 or 0)
-          local bottom = math.min(top + height - 1, last)
-          -- (Top-edge panes sit at row 1, below the always-on tabline. Their
-          -- winbar is the heart tab-fill row -- baseline.panetabs draws the tab
-          -- TITLE row there -- so the separator already begins on the heart line;
-          -- the ╭──╮ tab-tops overlay lives above it on the tabline row, which
-          -- stays clear of separator glyphs.)
-          -- If a wider pane sits below this separator spanning across its column
-          -- (e.g. the full-width bottom terminal under the tree|code split), the
-          -- vertical line otherwise dies a row short of that pane's horizontal
-          -- heart divider -- across the inter-window divider row (which carries
-          -- that pane's ╭──╮ tab-tops overlay) and onto its winbar, where a
-          -- 2-row tab puts the heart FILL. Extend the separator down onto that
-          -- heart row so the two meet on the same line, and lift it above the
-          -- pane-tab overlay so the heart shows at the crossing.
-          local zindex
-          local w = pane_below(bottom, col)
-          if w then
-            bottom = math.min(w.top, last)
-            zindex = 36
-          end
-          draw_one(top + c.v_row_offset, col, bottom - top + 1 + c.v_height_offset, zindex)
+    -- Stop above a global statusline (laststatus=3): nvim_win_get_height
+    -- doesn't subtract it, so a bottom-band pane would otherwise spill a
+    -- glyph onto the statusline row.
+    local last = vim.o.lines - 1 - (vim.o.laststatus == 3 and 1 or 0)
+    for _, r in ipairs(wins) do
+      local col = r.left + r.width
+      -- Only windows with a neighbour to the right have a separator.
+      if col < vim.o.columns and col ~= rgap then
+        -- r.top is the window's TOP row -- already the winbar row when the
+        -- window has a winbar (text sits one below), so the separator starts
+        -- right there and covers the winbar row too.
+        local height = r.height + (r.has_winbar and 1 or 0)
+        local bottom = math.min(r.top + height - 1, last)
+        -- (Top-edge panes sit at row 1, below the always-on tabline. Their
+        -- winbar is the heart tab-fill row -- baseline.panetabs draws the tab
+        -- TITLE row there -- so the separator already begins on the heart line;
+        -- the ╭──╮ tab-tops overlay lives above it on the tabline row, which
+        -- stays clear of separator glyphs.)
+        -- If a wider pane sits below this separator spanning across its column
+        -- (e.g. the full-width bottom terminal under the tree|code split), the
+        -- vertical line otherwise dies a row short of that pane's horizontal
+        -- heart divider -- across the inter-window divider row (which carries
+        -- that pane's ╭──╮ tab-tops overlay) and onto its winbar, where a
+        -- 2-row tab puts the heart FILL. Extend the separator down onto that
+        -- heart row so the two meet on the same line, and lift it above the
+        -- pane-tab overlay so the heart shows at the crossing.
+        local zindex = 30
+        local below = pane_below(bottom, col)
+        if below then
+          bottom = math.min(below.top, last)
+          zindex = 36
         end
+        draw(r.top, col, 1, bottom - r.top + 1, zindex)
       end
     end
 
@@ -453,7 +401,7 @@ local function redraw()
     -- way the old col-0 / last-col floats did. The bottom row is the
     -- heart-filled status line; the top is the tab rows. Only the file-tree
     -- box seams still need floats here.
-    if c.border then
+    if M.config.border then
       -- The leftmost CONTENT column (the tree/portrait column): just inside
       -- the left edge window and its blank gap column.
       local content_left = (edge.left and api.nvim_win_is_valid(edge.left)) and 2 or 0
@@ -461,28 +409,22 @@ local function redraw()
       -- Portrait rows in the left column: a float on top of a kitty graphics
       -- placement makes some terminals (notably WezTerm over SSH) drop the
       -- image entirely -- the tree-box seam row below must never land on one.
-      local skip = {}
-      for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-        if api.nvim_win_is_valid(win) and api.nvim_win_get_config(win).relative == '' then
-          local pos = api.nvim_win_get_position(win)
-          if pos[2] == content_left then
-            local buf = api.nvim_win_get_buf(win)
-            if vim.bo[buf].filetype == 'portrait' then
-              local hgt = api.nvim_win_get_height(win)
-              skip[#skip + 1] = { top = pos[1], bot = pos[1] + hgt - 1 }
-            end
+      local function in_portrait(row)
+        for _, r in ipairs(wins) do
+          if r.left == content_left and r.ft == 'portrait' and row >= r.top and row <= r.top + r.height - 1 then
+            return true
           end
         end
+        return false
       end
 
       -- File-tree box. The tree sits directly below the portrait in the left
       -- column, and directly above the bottom terminal that spans the whole left
-      -- area -- the interior loop's own separator for the tree (extended down via
-      -- pane_below) already meets that terminal, so there is no bottom seam to
-      -- close here and deliberately no bottom heart row: the tree runs straight
-      -- into the terminal with no divider between them. Only the TOP seam (between
-      -- the portrait and the tree) is left open by the per-window loop -- add a
-      -- heart row there so the box closes at the top.
+      -- area -- the separator loop's own line for the tree (extended down via
+      -- pane_below) already meets that terminal, so there is deliberately no
+      -- bottom heart row: the tree runs straight into the terminal. Only the
+      -- TOP seam (between the portrait and the tree) is left open by the
+      -- per-window loop -- add a heart row there so the box closes at the top.
       --
       -- Draw on the blank inter-window divider row just above the tree (top-1)
       -- when one exists, so we cover the gap rather than eat a tree line. If the
@@ -492,45 +434,27 @@ local function redraw()
       -- separator column at its right edge, so the heart row must STOP one short
       -- of it -- the row tiles "♡ " and its blank cell would otherwise land on the
       -- separator column and overwrite the connector's heart at the corner.
-      local function in_portrait(row)
-        for _, s in ipairs(skip) do
-          if row >= s.top and row <= s.bot then
-            return true
-          end
-        end
-        return false
-      end
+      --
       -- The left edge's hearts start at the tree box's top corner (seam row),
       -- so the portrait squares above it get no left border. Falls back to the
       -- full column (row 1) when there is no tree to anchor to.
       local ledge_from = 1
-      for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-        if
-          api.nvim_win_is_valid(win)
-          and api.nvim_win_get_config(win).relative == ''
-          and api.nvim_win_get_position(win)[2] == content_left
-          and vim.bo[api.nvim_win_get_buf(win)].filetype == 'NvimTree'
-        then
-          local pos = api.nvim_win_get_position(win)
-          local tw = api.nvim_win_get_width(win)
-          local top_row = in_portrait(pos[1] - 1) and pos[1] or pos[1] - 1
+      for _, r in ipairs(wins) do
+        if r.left == content_left and r.ft == 'NvimTree' then
+          local top_row = in_portrait(r.top - 1) and r.top or r.top - 1
           if top_row >= 0 then
             -- Start at column 0 so the row runs from the edge window's own
             -- heart, across the blank gap column, along the tree's top -- one
             -- unbroken cap whose left end IS the frame corner.
-            draw_hrow(top_row, 0, content_left + tw, 36)
+            draw(top_row, 0, content_left + r.width, 1, 36)
             ledge_from = math.max(1, top_row)
-          end
-          -- Close the tree box's top-right corner. The tree|code separator is
-          -- otherwise drawn only from the tree's own top row down (the interior
-          -- loop gives the portrait and the tree separators over their OWN rows
-          -- only), so the divider row between them (the tree's top seam row) is
-          -- left uncovered and the heart row above would hit a void at the corner.
-          -- Draw a vertical at the tree's right-edge column spanning just that
-          -- seam gap (a no-op when the portrait abuts the tree with no gap row).
-          local sep = pos[2] + tw
-          if top_row >= 0 then
-            draw_one(top_row, sep, pos[1] - top_row, 36)
+            -- Close the tree box's top-right corner. The tree|code separator is
+            -- otherwise drawn only from the tree's own top row down, so the
+            -- divider row between portrait and tree is left uncovered and the
+            -- heart row above would hit a void at the corner. Draw a vertical
+            -- at the tree's right-edge column spanning just that seam gap (a
+            -- no-op when the portrait abuts the tree with no gap row).
+            draw(top_row, r.left + r.width, 1, r.top - top_row, 36)
           end
           break
         end
@@ -540,23 +464,38 @@ local function redraw()
   else
     destroy_edges()
   end
+  trim_pool()
   overlay.busy = false
   overlay.pending = false
 end
 
+-- Layout events arrive in bursts: a border drag or an OS window resize fires a
+-- fresh batch every tick for as long as the drag lasts. `pending` coalesces
+-- everything that lands while a redraw is queued, and consecutive redraws are
+-- spaced REDRAW_MS apart -- a ~60fps cap, so the overlay tracks a live drag in
+-- lockstep with the grid (a slower cadence makes the hearts visibly trail the
+-- panes, which reads as jerk) while a pathological event flood still coalesces.
+-- The queued run always executes after the newest event, so the overlay always
+-- settles on the final layout.
+local REDRAW_MS = 16
+local last_redraw = 0
 local function schedule_redraw()
   if overlay.busy or overlay.pending then
     return
   end
   overlay.pending = true
-  vim.schedule(redraw)
+  local wait = math.max(0, REDRAW_MS - (vim.uv.now() - last_redraw))
+  vim.defer_fn(function()
+    last_redraw = vim.uv.now()
+    redraw()
+  end, wait)
 end
 
 function M.enable_overlay(on)
   overlay.enabled = on
-  -- Hide the native vertical line when the overlay owns it; restore the
-  -- fallback glyph when the overlay is off.
-  vim.opt.fillchars:append({ vert = on and ' ' or M.config.v_glyph })
+  -- Hide the native vertical line when the overlay owns it; restore a plain
+  -- heart on the native separator column when the overlay is off.
+  vim.opt.fillchars:append({ vert = on and ' ' or M.config.heart })
   schedule_redraw()
 end
 
@@ -567,8 +506,8 @@ end
 -- ---------------------------------------------------------------------------
 
 local function apply_hl()
-  vim.api.nvim_set_hl(0, 'WinSeparator', { fg = M.config.fg, bg = 'NONE', bold = true })
-  vim.api.nvim_set_hl(0, 'BannerVSep', { fg = M.config.fg, bg = 'NONE', bold = true })
+  api.nvim_set_hl(0, 'WinSeparator', { fg = M.config.fg, bg = 'NONE', bold = true })
+  api.nvim_set_hl(0, 'BannerVSep', { fg = M.config.fg, bg = 'NONE', bold = true })
 end
 
 function M.setup()
@@ -581,12 +520,12 @@ function M.setup()
   })
 
   apply_hl()
-  local group = vim.api.nvim_create_augroup('BannerSeparators', { clear = true })
+  local group = api.nvim_create_augroup('BannerSeparators', { clear = true })
   -- The colorscheme is applied after this runs and repaints our groups.
-  vim.api.nvim_create_autocmd('ColorScheme', { group = group, callback = apply_hl })
+  api.nvim_create_autocmd('ColorScheme', { group = group, callback = apply_hl })
 
   -- Reposition the vertical overlay whenever the window layout can change.
-  vim.api.nvim_create_autocmd(
+  api.nvim_create_autocmd(
     { 'WinNew', 'WinClosed', 'WinResized', 'VimResized', 'TabEnter', 'BufWinEnter' },
     { group = group, callback = schedule_redraw }
   )
@@ -594,22 +533,22 @@ function M.setup()
   -- The edge windows are chrome, not places to land: bounce focus off them
   -- (wincmd hjkl, mouse clicks, wincmd w cycling) back to the last real window,
   -- falling back to any non-edge split if 'previous' is an edge too.
-  vim.api.nvim_create_autocmd('WinEnter', {
+  api.nvim_create_autocmd('WinEnter', {
     group = group,
     callback = function()
-      local win = vim.api.nvim_get_current_win()
+      local win = api.nvim_get_current_win()
       if not is_edge(win) then
         return
       end
       vim.schedule(function()
-        if vim.api.nvim_get_current_win() ~= win then
+        if api.nvim_get_current_win() ~= win then
           return -- something else already moved focus
         end
         vim.cmd('wincmd p')
-        if is_edge(vim.api.nvim_get_current_win()) then
-          for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-            if vim.api.nvim_win_get_config(w).relative == '' and not is_edge(w) then
-              vim.api.nvim_set_current_win(w)
+        if is_edge(api.nvim_get_current_win()) then
+          for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+            if api.nvim_win_get_config(w).relative == '' and not is_edge(w) then
+              api.nvim_set_current_win(w)
               break
             end
           end
@@ -618,7 +557,7 @@ function M.setup()
     end,
   })
 
-  vim.api.nvim_create_user_command('BannerVSep', function(opts)
+  api.nvim_create_user_command('BannerVSep', function(opts)
     local arg = opts.args
     if arg == 'on' then
       M.enable_overlay(true)

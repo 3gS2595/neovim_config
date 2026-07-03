@@ -76,13 +76,16 @@ function M.setup()
 
   local group = vim.api.nvim_create_augroup('BaselineWinbar', { clear = true })
   -- Neovim redraws the winbar on its own for most normal editing (typing,
-  -- cursor moves, buffer/window switches). These cover the cases that can
-  -- change OUR content with nothing else forcing a repaint: async diagnostics
-  -- landing, a buffer being added/removed/renamed, a layout change, or (via
-  -- CursorHold) anything missed while idle.
+  -- cursor moves, buffer/window switches) AND whenever a window is resized --
+  -- the winbar expression is re-evaluated at the new width, so WinResized /
+  -- VimResized are deliberately absent here (a forced redrawstatus! per drag
+  -- tick just doubled the repaint work during resizes). These cover the cases
+  -- that can change OUR content with nothing else forcing a repaint: async
+  -- diagnostics landing, a buffer being added/removed/renamed, a structural
+  -- layout change, or (via CursorHold) anything missed while idle.
   vim.api.nvim_create_autocmd({
     'DiagnosticChanged', 'BufAdd', 'BufDelete', 'BufWritePost', 'TermOpen',
-    'WinNew', 'WinClosed', 'WinResized', 'VimResized', 'TabEnter', 'CursorHold',
+    'WinNew', 'WinClosed', 'TabEnter', 'CursorHold',
   }, {
     group = group,
     callback = function()
