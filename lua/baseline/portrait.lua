@@ -787,9 +787,11 @@ end
 
 -- Force the portrait window back to a true visual square (rows ~= cols / aspect) by
 -- handing the tree the leftover height. This necessarily OVERRIDES whatever height the
--- square currently has, so it must NOT run on a plain WinResized (a user drag) -- only
--- on events that reflow the whole layout anyway (terminal resize, window close, tab
--- switch) and on the initial attach. It only ever resizes the tree + square panes (never
+-- square currently has, so it must NOT run on a height-only WinResized (the user
+-- dragging the portrait/tree border) -- only on events that reflow the whole layout
+-- anyway (terminal resize, window close, tab switch), on the initial attach, and on a
+-- WIDTH change (dragging the column's vertical border re-squares the portrait to the
+-- new width so it never squishes). It only ever resizes the tree + square panes (never
 -- a global `wincmd =`), so other columns keep the size the user gave them.
 --
 -- The square sits in the SAME column as the tree, sharing its width; the square's
@@ -921,9 +923,10 @@ end
 
 local function setup_autocmds()
   local group = api.nvim_create_augroup('Portrait', { clear = true })
-  -- Re-square only on events that reflow the whole layout anyway. WinResized is
-  -- intentionally NOT here: it fires on every border drag, and re-squaring there
-  -- would fight the user's manual resize. WinScrolled is also excluded -- it fires
+  -- Re-square on events that reflow the whole layout anyway. WinResized is handled
+  -- separately below: a WIDTH change (vertical border drag) re-squares so the
+  -- portrait follows the column width, but a height-only drag is left alone so the
+  -- user can still resize that border by hand. WinScrolled is excluded -- it fires
   -- on every scroll and never moves the squares.
   -- Resize handling, in two tiers:
   --
@@ -980,8 +983,26 @@ local function setup_autocmds()
   local repaint = throttled(function()
     return state.resizing and M.config.resize_interval or 16
   end, function()
+    -- A sideways drag changes the column WIDTH: re-square to follow it, so the
+    -- portrait shrinks/grows with the tree column instead of squishing (the
+    -- height delta goes to the tree below, i.e. the square shrinks upward).
+    -- A height-only drag (the portrait/tree border itself) is still respected:
+    -- enforce_column only runs when the width actually moved.
+    local w_changed = false
     for _, pane in ipairs(state.panes) do
-      refresh_square(pane)
+      if pane.square and api.nvim_win_is_valid(pane.square) and pane.sgeo then
+        if square_geometry(pane).width ~= pane.sgeo.width then
+          w_changed = true
+          break
+        end
+      end
+    end
+    if w_changed then
+      enforce_column() -- resizes each square to the new width and refreshes it
+    else
+      for _, pane in ipairs(state.panes) do
+        refresh_square(pane)
+      end
     end
   end)
 
@@ -1036,11 +1057,12 @@ local function setup_autocmds()
       end))
     end,
   })
-  -- A user dragging a border (WinResized) only re-crops the heads into their new
-  -- boxes; it never forces a height, so manual resizing is respected. Gated on
-  -- state.ready: without kitty graphics there is nothing to paint, so resizes in
-  -- a plain terminal skip portrait entirely (enforce_column above still shapes
-  -- the column on settle).
+  -- A user dragging a border (WinResized): height-only drags just re-crop the
+  -- heads into their new boxes (manual resizing respected); a width change
+  -- re-squares the portrait to the new column width (see `repaint` above).
+  -- Gated on state.ready: without kitty graphics there is nothing to paint, so
+  -- resizes in a plain terminal skip portrait entirely (enforce_column in the
+  -- settle path above still shapes the column).
   api.nvim_create_autocmd('WinResized', {
     group = group,
     callback = function()

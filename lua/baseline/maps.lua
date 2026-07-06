@@ -13,10 +13,14 @@ keymap.set('n', 'dw', 'vb"_d')
 -- Select all
 keymap.set('n', '<C-a>', 'gg<S-v>G')
 
--- New tab
-keymap.set('n', 'te', ':tabedit')
-keymap.set('n', '<Tab>', ':tabnext<Return>')
-keymap.set('n', '<S-Tab>', ':tabprevious<Return>')
+-- Tab navigation drives the per-pane buffer tabs (baseline.panetabs), NOT native
+-- :tabpages: the whole layout (portrait, overlays, terminals) lives in a single
+-- tabpage, so :tabnext/:tabprevious here would silently do nothing (one tabpage)
+-- and :tabedit would swap in a broken second-tabpage layout. Point the intuitive
+-- Tab / Shift-Tab at the real tabs; the Chrome-style bindings (<C-Tab>, <C-w>,
+-- <C-t>, ...) live in baseline.panetabs.
+keymap.set('n', '<Tab>', function() require('baseline.panetabs').nav(1) end, { desc = 'Next tab' })
+keymap.set('n', '<S-Tab>', function() require('baseline.panetabs').nav(-1) end, { desc = 'Previous tab' })
 -- Split window
 keymap.set('n', 'ss', ':split<Return><C-w>w')
 keymap.set('n', 'sv', ':vsplit<Return><C-w>w')

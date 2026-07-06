@@ -242,20 +242,51 @@ end
 
 -- Closing -------------------------------------------------------------------
 
+-- The buffer to show once `buf` closes: the tab to its right, else the one to
+-- its left (Chrome's behaviour). nil when `buf` isn't in the list.
+local function neighbour(bufs, buf)
+  for i, b in ipairs(bufs) do
+    if b == buf then
+      return bufs[i + 1] or bufs[i - 1]
+    end
+  end
+end
+
 function M.close_buf(win, buf, role)
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then
     return
   end
-  if vim.api.nvim_win_get_buf(win) == buf then
-    local others = {}
-    for _, b in ipairs(buffers_for(role)) do
-      if b ~= buf then
-        others[#others + 1] = b
+  local is_term = vim.bo[buf].buftype == 'terminal'
+  -- Unsaved file buffer: confirm before it's discarded (Chrome's "Leave site?").
+  -- Without this, nvim_buf_delete below fails on the modified buffer and the
+  -- pcall swallows it -- the tab just refuses to close with no explanation.
+  if not is_term and vim.bo[buf].modified then
+    local name = vim.api.nvim_buf_get_name(buf)
+    name = name == '' and '[No Name]' or vim.fn.fnamemodify(name, ':t')
+    local choice = vim.fn.confirm(('"%s" has unsaved changes.'):format(name), '&Save\n&Discard\n&Cancel', 3)
+    if choice == 1 then -- Save, then close
+      local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+        vim.cmd('write')
+      end)
+      if not ok then
+        vim.notify('Tab not closed -- save failed: ' .. tostring(err), vim.log.levels.WARN)
+        return
       end
+    elseif choice ~= 2 then -- anything but Discard (Cancel / dismissed): keep it
+      return
     end
-    vim.api.nvim_win_set_buf(win, others[#others] or vim.api.nvim_create_buf(true, false))
   end
-  pcall(vim.api.nvim_buf_delete, buf, { force = vim.bo[buf].buftype == 'terminal' })
+  if vim.api.nvim_win_get_buf(win) == buf then
+    local repl = neighbour(buffers_for(role), buf) or vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_win_set_buf(win, repl)
+  end
+  -- force when it's a terminal, or a still-modified buffer the user chose to Discard.
+  pcall(vim.api.nvim_buf_delete, buf, { force = is_term or vim.bo[buf].modified })
+  -- Repaint the tab rows NOW. The BufDelete autocmd (baseline.winbar) already
+  -- fires a redrawstatus!, but BufDelete runs BEFORE the buffer leaves the list,
+  -- so that pass still draws the closing tab; without this the tab lingers until
+  -- the next incidental redraw (a keystroke, mouse move, or ~4s CursorHold).
+  vim.cmd('redrawstatus!')
 end
 
 -- Keyboard navigation (Chrome-style) ----------------------------------------
