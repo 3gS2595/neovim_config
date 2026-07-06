@@ -24,11 +24,20 @@ local splash = require('baseline.splash')
 -- (see plugins/editor.lua) and we no longer size the column to its content, so the
 -- tree keeps this width and never resizes itself. editor.lua reads M.TREE_WIDTH so
 -- there's a single source of truth.
-M.TREE_WIDTH = 31
+M.TREE_WIDTH = 28
 
 -- Remembered window handles and the sizes computed at startup, so :LayoutReset can
 -- restore the startup proportions on demand. Populated by fit_layout_to_fastfetch.
+-- Manual border drags overlay their own snapshot on top (claude_frac / tree_w /
+-- bottom_h, via snapshot_sizes), which apply_sizes prefers over the startup
+-- values -- so an OS-window resize restores YOUR latest proportions, and only
+-- :LayoutReset drops back to the startup defaults.
 local layout_state = nil
+
+-- vim.uv.now() deadline before which the WinResized watcher must NOT snapshot:
+-- apply_sizes sets it so the resize cascade it fires itself (possibly clamped on
+-- a small screen) is never mistaken for a manual drag.
+local suppress_until = 0
 
 -- Pin the tree column to the fixed default width, bounded only by the terminal's
 -- OWN total width (never by the fastfetch-measured left_w) -- that's the whole
@@ -36,10 +45,32 @@ local layout_state = nil
 -- to be narrow. Exposed standalone (not folded into apply_sizes) so build() can
 -- pin it immediately, synchronously, rather than waiting on the async fastfetch
 -- measurement that drives the rest of apply_sizes.
-local function apply_tree_width(treecol)
+local function apply_tree_width(treecol, width)
   if treecol and vim.api.nvim_win_is_valid(treecol) then
-    pcall(vim.api.nvim_win_set_width, treecol, math.max(12, math.min(vim.o.columns - 20, M.TREE_WIDTH)))
+    pcall(vim.api.nvim_win_set_width, treecol, math.max(12, math.min(vim.o.columns - 20, width or M.TREE_WIDTH)))
   end
+end
+
+-- Snapshot the panes' CURRENT sizes as the proportions future OS-window resizes
+-- restore: Claude as a fraction of the total width (a dragged 60% stays 60% on
+-- the new screen), the tree column and bottom terminal in absolute cells (they
+-- are content-sized, so "30 cols" / "14 rows" is the intent, not a share).
+-- Called only for manual border drags -- apply_sizes suppresses the watcher for
+-- its own cascades -- so until you drag something, the startup rule (left area
+-- at the fastfetch-fitted width, Claude absorbing the rest) stays in force.
+local function snapshot_sizes()
+  local s = layout_state
+  if not s then return end
+  if vim.api.nvim_win_is_valid(s.claude) then
+    s.claude_frac = vim.api.nvim_win_get_width(s.claude) / vim.o.columns
+  end
+  if s.treecol and vim.api.nvim_win_is_valid(s.treecol) then
+    s.tree_w = vim.api.nvim_win_get_width(s.treecol)
+  end
+  if vim.api.nvim_win_is_valid(s.bottom) then
+    s.bottom_h = vim.api.nvim_win_get_height(s.bottom)
+  end
+  s.snap_cols, s.snap_lines = vim.o.columns, vim.o.lines
 end
 
 -- Apply the startup pane sizes from layout_state: Claude takes everything outside
@@ -53,12 +84,37 @@ local function apply_sizes()
   if not s then return end
   if vim.api.nvim_win_is_valid(s.claude) then
     local edge = require('baseline.banners').edge_overhead()
-    pcall(vim.api.nvim_win_set_width, s.claude, math.max(1, vim.o.columns - s.left_w - 1 - edge))
+    -- A manual-drag snapshot takes precedence: Claude keeps its dragged SHARE of
+    -- the screen (clamped so the left area keeps its 20-col minimum). Without
+    -- one, the startup rule applies: the left area keeps the fastfetch-fitted
+    -- left_w and Claude absorbs the whole width change.
+    local w
+    if s.claude_frac then
+      w = math.min(vim.o.columns - 20, math.floor(vim.o.columns * s.claude_frac + 0.5))
+    else
+      w = vim.o.columns - s.left_w - 1 - edge
+    end
+    pcall(vim.api.nvim_win_set_width, s.claude, math.max(1, w))
   end
-  apply_tree_width(s.treecol)
+  apply_tree_width(s.treecol, s.tree_w)
   if vim.api.nvim_win_is_valid(s.bottom) then
-    pcall(vim.api.nvim_win_set_height, s.bottom, s.bottom_height)
+    -- The height (startup fit, or your dragged bottom_h) was chosen at SOME
+    -- screen size; re-clamp against the current vim.o.lines so a shrunken OS
+    -- window doesn't get a bottom pane that squeezes the top row to its minimums.
+    local h = math.max(3, math.min(vim.o.lines - 6, s.bottom_h or s.bottom_height))
+    pcall(vim.api.nvim_win_set_height, s.bottom, h)
+    -- Pin the height so automatic reflows leave this pane alone: without this,
+    -- Neovim's proportional reflow scales it during an OS-window drag (and
+    -- portrait's enforce_column can steal rows from it), and the snap back to
+    -- bottom_height afterwards reads as the pane jerking. Explicit sets (this
+    -- one, or a user border drag) still work on a winfixheight window.
+    vim.wo[s.bottom].winfixheight = true
   end
+  -- Applying is not a user drag: record the dims it happened at and hold the
+  -- WinResized watcher off the cascade it fires, so the (possibly clamped)
+  -- applied sizes never overwrite the drag snapshot.
+  s.snap_cols, s.snap_lines = vim.o.columns, vim.o.lines
+  suppress_until = vim.uv.now() + 400
 end
 
 -- The bottom terminal window that shows the fastfetch splash, so baseline.splash_images
@@ -68,12 +124,17 @@ function M.splash_win()
 end
 
 -- Restore the panes to their startup sizes (tree width, Claude width, bottom
--- terminal height). Exposed as the :LayoutReset user command.
+-- terminal height), dropping any manual-drag snapshot so the STARTUP values
+-- come back. Exposed as the :LayoutReset user command; drags after this
+-- re-snapshot as usual.
 function M.reset()
   if not layout_state then
     vim.notify('LayoutReset: no startup layout to restore', vim.log.levels.WARN)
     return
   end
+  layout_state.claude_frac = nil
+  layout_state.tree_w = nil
+  layout_state.bottom_h = nil
   apply_sizes()
 end
 
@@ -279,16 +340,19 @@ function M.setup()
 
   local group = vim.api.nvim_create_augroup('StartupLayout', { clear = true })
 
-  -- Terminal window resized: re-apply the startup proportions so Claude absorbs
-  -- the width change and the tree/bottom panes keep their fixed sizes. Guarded
-  -- directly on layout_state (not M.reset) so a plain `nvim <file>` session with
-  -- no startup layout doesn't warn on every resize.
+  -- Terminal window resized: re-apply the remembered proportions -- your latest
+  -- manual sizing if you've dragged a border since startup, the startup defaults
+  -- otherwise. Guarded directly on layout_state (not M.reset) so a plain
+  -- `nvim <file>` session with no startup layout doesn't warn on every resize.
   --
   -- Debounced to the END of the resize: an OS window drag fires VimResized once
   -- per tick, and re-fitting the panes on every tick fires a WinResized cascade
   -- through every UI module each time -- the main source of resize jerk.
   -- Neovim's own proportional reflow keeps the layout usable while the drag is
-  -- in flight; we snap back to the startup proportions once it settles.
+  -- in flight (the bottom pane sits it out entirely via winfixheight); we snap
+  -- back to the startup proportions once it settles. 100ms deliberately beats
+  -- portrait's 150ms enforce_column settle, so the columns are back at their
+  -- final widths before the squares are re-derived from them.
   local resize_timer = vim.uv.new_timer()
   vim.api.nvim_create_autocmd('VimResized', {
     group = group,
@@ -297,6 +361,29 @@ function M.setup()
         resize_timer:stop()
         resize_timer:start(100, 0, vim.schedule_wrap(apply_sizes))
       end
+    end,
+  })
+
+  -- A border drag is the user re-proportioning the layout: once it settles,
+  -- snapshot the new sizes so the next OS-window resize restores THESE
+  -- proportions instead of the startup defaults (:LayoutReset stays the hard
+  -- reset). Two guards separate a drag from everything else that fires
+  -- WinResized: the screen dims must be unchanged since the last apply/snapshot
+  -- (an OS resize reflow changes them before apply_sizes runs), and apply_sizes'
+  -- own resize cascade lands inside its suppress_until window.
+  local snapshot_timer = vim.uv.new_timer()
+  vim.api.nvim_create_autocmd('WinResized', {
+    group = group,
+    callback = function()
+      if not layout_state then return end
+      snapshot_timer:stop()
+      snapshot_timer:start(200, 0, vim.schedule_wrap(function()
+        local s = layout_state
+        if s and vim.uv.now() >= suppress_until
+          and vim.o.columns == s.snap_cols and vim.o.lines == s.snap_lines then
+          snapshot_sizes()
+        end
+      end))
     end,
   })
 

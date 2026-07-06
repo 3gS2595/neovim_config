@@ -3,9 +3,11 @@
 --   Row 1 (overlay): ╭──────╮╭────╮                 <- on the free row ABOVE the pane
 --   Row 2 (winbar):  │ a.lua ×││ b ×│ <celestial pattern fills the rest>
 --
--- Row 2 is the native winbar (baseline.winbar sets a single global 'winbar'
--- whose %{%...%} expression Neovim evaluates per-window, with
--- vim.g.statusline_winid naming the window being drawn -- see M.winbar below):
+-- Row 2 is the native winbar (baseline.winbar applies one shared %{%...%}
+-- expression WINDOW-LOCALLY to every content pane -- the global 'winbar' stays
+-- empty so chrome windows like the tree can truly have no row -- and Neovim
+-- evaluates it per-window, with vim.g.statusline_winid naming the window
+-- being drawn -- see M.winbar below):
 -- the tab sides + title + × close button, plus the heart/celestial pattern
 -- filling the leftover width. Neovim genuinely RESERVES the winbar row, so the
 -- pane's buffer text starts on the row below it -- nothing covers content.
@@ -65,6 +67,19 @@ local function trunc(s, w)
     out[#out + 1] = string.rep(' ', w - used)
   end
   return table.concat(out)
+end
+
+-- Truncate `s` to at most `w` display columns (multibyte-safe, unlike a byte
+-- :sub), marking the cut with an ellipsis. Used both to cap titles at capture
+-- time (24 cols) and to shrink labels further when a crowded row must fit.
+local function fit_label(s, w)
+  if dw(s) <= w then
+    return s
+  end
+  if w <= 1 then
+    return trunc(s, w)
+  end
+  return (trunc(s, w - 1):gsub('%s+$', '')) .. '…'
 end
 
 -- The tab fill (M.config.fill), repeated to `w` display columns.
@@ -143,15 +158,39 @@ local function buffers_for(role)
   return out
 end
 
+-- Terminal tab titles: what the terminal is DOING, like a real terminal's tabs.
+-- b:term_title carries the running program's title (OSC 0/2, or the shell's
+-- foreground-process reporting); when nothing has set one it just echoes the
+-- term://cwd//pid:cmd buffer name, in which case we fall back to the launch
+-- command's basename. Labels are served from this cache, refreshed by a 1s
+-- poll in setup() (Neovim fires no event on term_title changes) -- a TUI
+-- rewriting its title every frame moves the tab at most once a second, which
+-- is why reading term_title live used to be avoided as flicker-prone.
+local term_labels = {}
+
+local function term_label(buf)
+  local title = vim.b[buf].term_title
+  if type(title) == 'string' and not title:match('^term://') then
+    title = title:gsub('%c', ''):gsub('^%s+', ''):gsub('%s+$', '')
+    if title ~= '' then
+      return fit_label(title, 24)
+    end
+  end
+  local cmd = vim.api.nvim_buf_get_name(buf):match('//%d+:(.+)$')
+  if cmd and cmd ~= '' then
+    return fit_label(vim.fn.fnamemodify((cmd:gsub('%s.*$', '')), ':t'), 24)
+  end
+  return 'term'
+end
+
 local function label(buf, role)
   if role == 'terms' then
-    -- Derived from the (stable) buffer name, not b:term_title which a live TUI
-    -- rewrites constantly and would make the tab flicker.
-    local cmd = vim.api.nvim_buf_get_name(buf):match('//%d+:(.+)$')
-    if cmd and cmd ~= '' then
-      return vim.fn.fnamemodify((cmd:gsub('%s.*$', '')), ':t'):sub(1, 18)
+    local l = term_labels[buf]
+    if not l then
+      l = term_label(buf)
+      term_labels[buf] = l
     end
-    return 'term'
+    return l
   end
   local name = vim.api.nvim_buf_get_name(buf)
   return name == '' and '[No Name]' or vim.fn.fnamemodify(name, ':t')
@@ -164,24 +203,124 @@ end
 --           {byte0, byte1, group} highlight ranges, painted into the overlay
 --   bodies: winbar string for row 2 (inline %#..# highlights)
 --   clicks: {d0, d1, x0, x1, buf} display-column ranges per tab (0-based), row 2
+-- Overflow handling ----------------------------------------------------------
+
+-- Display columns of per-tab chrome around the label: '│ ' + ' × │'.
+local TAB_PAD = 6
+-- Crowded tabs shrink together (Chrome-style) down to this many label columns;
+-- below that the strip scrolls around the active tab instead.
+local MIN_LABEL = 6
+
+-- Edge indicator for `n` tabs hidden off the left (dir -1) / right (dir 1).
+local function ind_text(n, dir)
+  return dir < 0 and (' ‹' .. n .. ' ') or (' ' .. n .. '› ')
+end
+
 local function build(win, role, width)
   local cur = vim.api.nvim_win_get_buf(win)
   local top, thl, bodies, clicks = {}, {}, {}, {}
   local disp, tb = 0, 0 -- display column / tops byte cursor
+  local bufs = buffers_for(role)
+  local labels, widths, natural = {}, {}, 0
+  for i, b in ipairs(bufs) do
+    labels[i] = label(b, role)
+    widths[i] = dw(labels[i])
+    natural = natural + widths[i] + TAB_PAD
+  end
+
   -- Inset the tabs by config.lead columns so they start part way in, framed by
   -- the separator pattern. Row 1 (the tab-tops row) gets plain spaces -- it never
   -- carries the pattern -- while row 2 (the title row) gets the celestial fill,
   -- so the pattern shows to the LEFT of the tabs just as it does to their right.
-  local lead = M.config.lead or 0
+  -- The inset is the FIRST thing overflow eats: it gives way column-for-column
+  -- to keep the tabs at natural width, and labels only start shrinking once
+  -- it's gone.
+  local lead = math.min(M.config.lead or 0, math.max(0, width - natural))
   if lead > 0 then
     top[#top + 1] = string.rep(' ', lead)
     tb = lead
     bodies[#bodies + 1] = '%#PaneTabFill#' .. esc(pattern(lead))
     disp = lead
   end
-  for _, b in ipairs(buffers_for(role)) do
+  local avail = width - lead
+
+  -- Shrink to fit: the largest per-label cap at which every tab still fits.
+  -- Crowding narrows ALL tabs together before anything gets hidden.
+  local cap = 0
+  for _, w in ipairs(widths) do
+    cap = math.max(cap, w)
+  end
+  local function fits(c)
+    local t = 0
+    for _, w in ipairs(widths) do
+      t = t + math.min(w, c) + TAB_PAD
+    end
+    return t <= avail
+  end
+  while cap > MIN_LABEL and not fits(cap) do
+    cap = cap - 1
+  end
+
+  -- Scroll window: when even minimum-width tabs overflow, show a contiguous
+  -- run around the active tab and put hidden-count indicators at the edges.
+  -- Grown a tab at a time on alternating sides so the active tab stays roughly
+  -- centred; every candidate is costed WITH the indicators it would need, so
+  -- the finished strip never exceeds the pane.
+  local first, last = 1, #bufs
+  if #bufs > 0 and not fits(cap) then
+    local idx = 1
+    for i, b in ipairs(bufs) do
+      if b == cur then
+        idx = i
+        break
+      end
+    end
+    local function used(f, l)
+      local t = 0
+      for i = f, l do
+        t = t + math.min(widths[i], cap) + TAB_PAD
+      end
+      if f > 1 then
+        t = t + dw(ind_text(f - 1, -1))
+      end
+      if l < #bufs then
+        t = t + dw(ind_text(#bufs - l, 1))
+      end
+      return t
+    end
+    first, last = idx, idx
+    local grew = true
+    while grew do
+      grew = false
+      if last < #bufs and used(first, last + 1) <= avail then
+        last, grew = last + 1, true
+      end
+      if first > 1 and used(first - 1, last) <= avail then
+        first, grew = first - 1, true
+      end
+    end
+    -- Degenerate pane: even the lone active tab (plus indicators) overflows at
+    -- MIN_LABEL, so squeeze its label below the usual floor rather than clip.
+    while cap > 1 and used(first, last) > avail do
+      cap = cap - 1
+    end
+  end
+
+  -- '‹N' hidden-count indicator (clickable: steps to the previous tab).
+  if first > 1 then
+    local t = ind_text(first - 1, -1)
+    local cell = string.rep(' ', dw(t))
+    top[#top + 1] = cell
+    tb = tb + #cell
+    bodies[#bodies + 1] = '%#PaneTabMore#' .. esc(t)
+    clicks[#clicks + 1] = { d0 = disp, d1 = disp + dw(t), nav = -1 }
+    disp = disp + dw(t)
+  end
+
+  for i = first, last do
+    local b = bufs[i]
     local g = b == cur and 'PaneTabTop' or 'PaneTabTopNC'
-    local name = ' ' .. label(b, role) .. ' '
+    local name = ' ' .. fit_label(labels[i], cap) .. ' '
     local body = name .. CLOSE .. ' ' -- ' name × '
     local bw = dw(body)
 
@@ -202,6 +341,17 @@ local function build(win, role, width)
     disp = disp + bw + 2
   end
 
+  -- 'N›' hidden-count indicator (clickable: steps to the next tab).
+  if last < #bufs then
+    local t = ind_text(#bufs - last, 1)
+    local cell = string.rep(' ', dw(t))
+    top[#top + 1] = cell
+    tb = tb + #cell
+    bodies[#bodies + 1] = '%#PaneTabMore#' .. esc(t)
+    clicks[#clicks + 1] = { d0 = disp, d1 = disp + dw(t), nav = 1 }
+    disp = disp + dw(t)
+  end
+
   -- Fill the leftover width with the celestial pattern (row 2 only).
   local fill = pattern(width - disp)
   if fill ~= '' then
@@ -216,9 +366,9 @@ end
 -- content window to its overlay {win, buf, sig}; `clicks` maps a content
 -- window to the display-column ranges of the tabs its winbar currently shows
 -- (refreshed both by M.winbar and by the overlay redraw).
-local uv = vim.uv
+local frameclock = require('baseline.frameclock')
 local ns = vim.api.nvim_create_namespace('panetabs_tops')
-local ov = { tops = {}, clicks = {}, timer = nil, in_redraw = false }
+local ov = { tops = {}, clicks = {}, in_redraw = false }
 
 -- Winbar component baseline.winbar calls: the tab title row for tagged panes,
 -- else the heart banner. `win` defaults to the current window; baseline.winbar
@@ -242,20 +392,51 @@ end
 
 -- Closing -------------------------------------------------------------------
 
+-- The buffer to show once `buf` closes: the tab to its right, else the one to
+-- its left (Chrome's behaviour). nil when `buf` isn't in the list.
+local function neighbour(bufs, buf)
+  for i, b in ipairs(bufs) do
+    if b == buf then
+      return bufs[i + 1] or bufs[i - 1]
+    end
+  end
+end
+
 function M.close_buf(win, buf, role)
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then
     return
   end
-  if vim.api.nvim_win_get_buf(win) == buf then
-    local others = {}
-    for _, b in ipairs(buffers_for(role)) do
-      if b ~= buf then
-        others[#others + 1] = b
+  local is_term = vim.bo[buf].buftype == 'terminal'
+  -- Unsaved file buffer: confirm before it's discarded (Chrome's "Leave site?").
+  -- Without this, nvim_buf_delete below fails on the modified buffer and the
+  -- pcall swallows it -- the tab just refuses to close with no explanation.
+  if not is_term and vim.bo[buf].modified then
+    local name = vim.api.nvim_buf_get_name(buf)
+    name = name == '' and '[No Name]' or vim.fn.fnamemodify(name, ':t')
+    local choice = vim.fn.confirm(('"%s" has unsaved changes.'):format(name), '&Save\n&Discard\n&Cancel', 3)
+    if choice == 1 then -- Save, then close
+      local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+        vim.cmd('write')
+      end)
+      if not ok then
+        vim.notify('Tab not closed -- save failed: ' .. tostring(err), vim.log.levels.WARN)
+        return
       end
+    elseif choice ~= 2 then -- anything but Discard (Cancel / dismissed): keep it
+      return
     end
-    vim.api.nvim_win_set_buf(win, others[#others] or vim.api.nvim_create_buf(true, false))
   end
-  pcall(vim.api.nvim_buf_delete, buf, { force = vim.bo[buf].buftype == 'terminal' })
+  if vim.api.nvim_win_get_buf(win) == buf then
+    local repl = neighbour(buffers_for(role), buf) or vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_win_set_buf(win, repl)
+  end
+  -- force when it's a terminal, or a still-modified buffer the user chose to Discard.
+  pcall(vim.api.nvim_buf_delete, buf, { force = is_term or vim.bo[buf].modified })
+  -- Repaint the tab rows NOW. The BufDelete autocmd (baseline.winbar) already
+  -- fires a redrawstatus!, but BufDelete runs BEFORE the buffer leaves the list,
+  -- so that pass still draws the closing tab; without this the tab lingers until
+  -- the next incidental redraw (a keystroke, mouse move, or ~4s CursorHold).
+  vim.cmd('redrawstatus!')
 end
 
 -- Keyboard navigation (Chrome-style) ----------------------------------------
@@ -369,12 +550,19 @@ function M._click()
   local col = mp.wincol - 1
   for _, c in ipairs(ov.clicks[win] or {}) do
     if col >= c.d0 and col < c.d1 then
-      local buf = c.buf
-      local close = col >= c.x0 and col < c.x1
+      local buf, nav = c.buf, c.nav
+      local close = not nav and col >= c.x0 and col < c.x1
       -- Defer the switch: this is called from an <expr> mapping, where changing
       -- the window/buffer is blocked by textlock (E565).
       vim.schedule(function()
         if not vim.api.nvim_win_is_valid(win) then
+          return
+        end
+        if nav then
+          -- Overflow indicator: focus the pane, then step one tab towards the
+          -- hidden side (the scroll window follows the active tab).
+          pcall(vim.api.nvim_set_current_win, win)
+          M.nav(nav)
           return
         end
         if close then
@@ -485,29 +673,15 @@ local function redraw()
 end
 
 local function schedule()
-  if ov.in_redraw or ov.timer then
+  -- ov.in_redraw: update_tops can fire layout autocmds that re-enter here; the
+  -- running pass captures the final state, so there is nothing to queue.
+  if ov.in_redraw then
     return
   end
-  -- 16ms = a ~60fps cap: fast enough that the tab tops track a live drag in
-  -- lockstep with the panes, while a burst of layout events still coalesces
-  -- into one sig-checked redraw per frame.
-  ov.timer = uv.new_timer()
-  ov.timer:start(
-    16,
-    0,
-    vim.schedule_wrap(function()
-      if ov.timer then
-        ov.timer:stop()
-        pcall(function()
-          ov.timer:close()
-        end)
-        ov.timer = nil
-      end
-      ov.in_redraw = true
-      pcall(redraw)
-      ov.in_redraw = false
-    end)
-  )
+  -- The shared frame clock coalesces the whole layout-event burst into one
+  -- sig-checked redraw per ~60fps frame, in lockstep with the banner hearts on
+  -- the same clock, so the tab tops track a live drag without trailing the panes.
+  frameclock.request('panetabs')
 end
 
 -- Setup ---------------------------------------------------------------------
@@ -518,11 +692,19 @@ local function apply_hl()
   vim.api.nvim_set_hl(0, 'PaneTabTopNC', { fg = c.fg, bg = 'NONE' })
   vim.api.nvim_set_hl(0, 'PaneTabClose', { fg = c.close, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabFill', { fg = c.fg, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'PaneTabMore', { fg = c.active, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabBar', { bg = 'NONE' })
 end
 
 function M.setup()
   apply_hl()
+  -- in_redraw guards against update_tops' autocmds re-entering schedule() while
+  -- this pass runs (see schedule); the clock itself already serialises frames.
+  frameclock.register('panetabs', function()
+    ov.in_redraw = true
+    pcall(redraw)
+    ov.in_redraw = false
+  end)
 
   -- Every pane needs a free (non-content) row directly ABOVE it for the tab
   -- tops overlay: stacked panes have the blank horizontal-separator row
@@ -556,6 +738,36 @@ function M.setup()
     'BufWritePost',
   }, { group = group, callback = schedule })
 
+  -- Terminal-title watcher: term_title changes fire no autocmd, so poll the
+  -- label cache once a second and repaint (tops overlay via the frameclock,
+  -- title row via redrawstatus) ONLY when a label actually changed. Buffers
+  -- that vanished are dropped from the cache on the same pass.
+  local title_timer = vim.uv.new_timer()
+  title_timer:start(
+    1000,
+    1000,
+    vim.schedule_wrap(function()
+      local changed, seen = false, {}
+      for _, b in ipairs(buffers_for('terms')) do
+        seen[b] = true
+        local l = term_label(b)
+        if term_labels[b] ~= l then
+          term_labels[b] = l
+          changed = true
+        end
+      end
+      for b in pairs(term_labels) do
+        if not seen[b] then
+          term_labels[b] = nil
+        end
+      end
+      if changed then
+        schedule()
+        vim.cmd('redrawstatus!')
+      end
+    end)
+  )
+
   -- THE global left-button router. Every clickable UI region is handled here,
   -- in one mapping: two modules each mapping <LeftMouse> globally would clobber
   -- each other (last setup wins), which is how the portrait's map used to
@@ -588,9 +800,17 @@ function M.setup()
   -- start a visual selection from the 1-cell wiggle almost every click ships
   -- with. A press that fell through clears the flag, so dragging in pane
   -- content still selects text normally.
+  --
+  -- A press consumed on a tab TITLE row additionally arms `drag`: dragging
+  -- that row moves the pane's top boundary, matching the native separator
+  -- drag you already get on the tab-tops row directly above it. {win, row} =
+  -- the grabbed pane plus the last mouse screen row handled, so a wiggle
+  -- within one cell schedules nothing.
   local swallowed = false
+  local drag = nil
   local function route(key)
     local mp = vim.fn.getmousepos()
+    drag = nil
     if
       mp.winid ~= 0
       and vim.api.nvim_win_is_valid(mp.winid)
@@ -606,6 +826,7 @@ function M.setup()
     end
     if M._click() then
       swallowed = true
+      drag = { win = mp.winid, row = mp.screenrow }
       return ''
     end
     swallowed = false
@@ -629,9 +850,36 @@ function M.setup()
     end, { expr = true, desc = 'Left-click router (portrait / pane tabs / Claude)' })
   end
   vim.keymap.set({ 'n', 'i', 'v', 't' }, '<LeftDrag>', function()
-    return swallowed and '' or '<LeftDrag>'
-  end, { expr = true, desc = 'Swallow drags of consumed clicks' })
+    if not swallowed then
+      return '<LeftDrag>'
+    end
+    local mp = vim.fn.getmousepos()
+    if drag and mp.screenrow ~= drag.row then
+      drag.row = mp.screenrow
+      local win, row = drag.win, mp.screenrow
+      -- Deferred: moving window boundaries is blocked inside an <expr> mapping.
+      vim.schedule(function()
+        if not vim.api.nvim_win_is_valid(win) then
+          return
+        end
+        local above = vim.api.nvim_win_call(win, function()
+          return vim.fn.win_getid(vim.fn.winnr('k'))
+        end)
+        if above == 0 or above == win then
+          return -- top-edge pane: no boundary above to move
+        end
+        -- Put the grabbed title row on the mouse's screen row: the boundary
+        -- above the pane sits one row higher, and nvim_win_get_position's
+        -- 0-based row IS that boundary's 1-based screen row. Computed as an
+        -- absolute target, not a delta, so a drag past the min-height clamp
+        -- doesn't accumulate error on the way back.
+        vim.fn.win_move_statusline(above, row - 1 - vim.api.nvim_win_get_position(win)[1])
+      end)
+    end
+    return ''
+  end, { expr = true, desc = 'Swallow drags of consumed clicks; tab-row drags resize' })
   vim.keymap.set({ 'n', 'i', 'v', 't' }, '<LeftRelease>', function()
+    drag = nil
     if swallowed then
       swallowed = false
       return ''

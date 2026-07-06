@@ -11,6 +11,7 @@
 --     edges, plus a heart cap over the file-tree box (see the edge section).
 
 local api = vim.api
+local frameclock = require('baseline.frameclock')
 local M = {}
 
 M.config = {
@@ -51,11 +52,12 @@ end
 -- Overlay floats (vertical separators + horizontal heart rows)
 -- ---------------------------------------------------------------------------
 
--- `busy` guards against the WinClosed events our own teardown fires; `pending`
--- coalesces bursts of layout events into a single scheduled redraw. `pool`
--- holds the overlay floats, reused across redraws: `used` counts how many the
--- current redraw has claimed, and anything beyond it is closed afterwards.
-local overlay = { enabled = true, pool = {}, used = 0, busy = false, pending = false }
+-- `busy` guards against the WinClosed events our own teardown fires (and against
+-- ensure_edges' WinNew re-entering schedule_redraw). Burst coalescing now lives
+-- in the shared frame clock (baseline.frameclock). `pool` holds the overlay
+-- floats, reused across redraws: `used` counts how many the current redraw has
+-- claimed, and anything beyond it is closed afterwards.
+local overlay = { enabled = true, pool = {}, used = 0, busy = false }
 
 -- Heart fill for a float: a column of single hearts when it is 1 column wide,
 -- otherwise a '♡ ' tiled row (the horizontal window-edge / tree-cap rows).
@@ -227,15 +229,19 @@ local function make_edge(side)
   if not ok then
     return nil
   end
+  -- baseline.winbar leaves tagged edge windows alone: the winbar values below
+  -- are ours, and its per-window expression must never overwrite them.
+  pcall(api.nvim_win_set_var, win, 'banner_edge', true)
   local wo = vim.wo[win]
   wo.winfixwidth = true
-  -- 'winbar' is global-local: an empty LOCAL value falls back to the global
-  -- winbar expression, which reserves a blank row at the window's top and
-  -- pushes the hearts one row down. Set an explicit 1-cell value instead --
-  -- for the right edge that row IS the frame's top corner heart, aligned with
-  -- the tab rows' heart-fill line; the left edge keeps it blank so the
-  -- portrait above the tree gets no border (paint_left_edge swaps the heart
-  -- in when the column runs full height with no tree to stop at).
+  -- The winbar row must EXIST here: it aligns the frame's top with the tab
+  -- rows' heart-fill line. The global 'winbar' is empty (baseline.winbar
+  -- applies its expression window-locally), so an empty local value would drop
+  -- the row and shift the hearts up one -- set an explicit 1-cell value. For
+  -- the right edge that row IS the frame's top corner heart; the left edge
+  -- keeps it blank so the portrait above the tree gets no border
+  -- (paint_left_edge swaps the heart in when the column runs full height with
+  -- no tree to stop at).
   wo.winbar = side == 'right' and '%#BannerVSep#' .. M.config.heart or ' '
   wo.winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
   wo.number = false
@@ -466,29 +472,22 @@ local function redraw()
   end
   trim_pool()
   overlay.busy = false
-  overlay.pending = false
 end
 
 -- Layout events arrive in bursts: a border drag or an OS window resize fires a
--- fresh batch every tick for as long as the drag lasts. `pending` coalesces
--- everything that lands while a redraw is queued, and consecutive redraws are
--- spaced REDRAW_MS apart -- a ~60fps cap, so the overlay tracks a live drag in
--- lockstep with the grid (a slower cadence makes the hearts visibly trail the
--- panes, which reads as jerk) while a pathological event flood still coalesces.
--- The queued run always executes after the newest event, so the overlay always
--- settles on the final layout.
-local REDRAW_MS = 16
-local last_redraw = 0
+-- fresh batch every tick for as long as the drag lasts. The shared frame clock
+-- (baseline.frameclock) coalesces them to one redraw per ~60fps frame, in
+-- lockstep with panetabs' tab tops on the same clock -- a slower cadence makes
+-- the hearts visibly trail the panes, which reads as jerk. The trailing frame
+-- always lands after the newest event, so the overlay settles on the final layout.
 local function schedule_redraw()
-  if overlay.busy or overlay.pending then
+  -- overlay.busy: a redraw is already running (ensure_edges' split fires WinNew
+  -- synchronously back into here); the in-flight pass captures the final state,
+  -- so there is nothing to queue.
+  if overlay.busy then
     return
   end
-  overlay.pending = true
-  local wait = math.max(0, REDRAW_MS - (vim.uv.now() - last_redraw))
-  vim.defer_fn(function()
-    last_redraw = vim.uv.now()
-    redraw()
-  end, wait)
+  frameclock.request('banners')
 end
 
 function M.enable_overlay(on)
@@ -520,6 +519,7 @@ function M.setup()
   })
 
   apply_hl()
+  frameclock.register('banners', redraw)
   local group = api.nvim_create_augroup('BannerSeparators', { clear = true })
   -- The colorscheme is applied after this runs and repaints our groups.
   api.nvim_create_autocmd('ColorScheme', { group = group, callback = apply_hl })
