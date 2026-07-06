@@ -69,6 +69,19 @@ local function trunc(s, w)
   return table.concat(out)
 end
 
+-- Truncate `s` to at most `w` display columns (multibyte-safe, unlike a byte
+-- :sub), marking the cut with an ellipsis. Used both to cap titles at capture
+-- time (24 cols) and to shrink labels further when a crowded row must fit.
+local function fit_label(s, w)
+  if dw(s) <= w then
+    return s
+  end
+  if w <= 1 then
+    return trunc(s, w)
+  end
+  return (trunc(s, w - 1):gsub('%s+$', '')) .. '…'
+end
+
 -- The tab fill (M.config.fill), repeated to `w` display columns.
 local function pattern(w)
   if w <= 0 then
@@ -145,15 +158,39 @@ local function buffers_for(role)
   return out
 end
 
+-- Terminal tab titles: what the terminal is DOING, like a real terminal's tabs.
+-- b:term_title carries the running program's title (OSC 0/2, or the shell's
+-- foreground-process reporting); when nothing has set one it just echoes the
+-- term://cwd//pid:cmd buffer name, in which case we fall back to the launch
+-- command's basename. Labels are served from this cache, refreshed by a 1s
+-- poll in setup() (Neovim fires no event on term_title changes) -- a TUI
+-- rewriting its title every frame moves the tab at most once a second, which
+-- is why reading term_title live used to be avoided as flicker-prone.
+local term_labels = {}
+
+local function term_label(buf)
+  local title = vim.b[buf].term_title
+  if type(title) == 'string' and not title:match('^term://') then
+    title = title:gsub('%c', ''):gsub('^%s+', ''):gsub('%s+$', '')
+    if title ~= '' then
+      return fit_label(title, 24)
+    end
+  end
+  local cmd = vim.api.nvim_buf_get_name(buf):match('//%d+:(.+)$')
+  if cmd and cmd ~= '' then
+    return fit_label(vim.fn.fnamemodify((cmd:gsub('%s.*$', '')), ':t'), 24)
+  end
+  return 'term'
+end
+
 local function label(buf, role)
   if role == 'terms' then
-    -- Derived from the (stable) buffer name, not b:term_title which a live TUI
-    -- rewrites constantly and would make the tab flicker.
-    local cmd = vim.api.nvim_buf_get_name(buf):match('//%d+:(.+)$')
-    if cmd and cmd ~= '' then
-      return vim.fn.fnamemodify((cmd:gsub('%s.*$', '')), ':t'):sub(1, 18)
+    local l = term_labels[buf]
+    if not l then
+      l = term_label(buf)
+      term_labels[buf] = l
     end
-    return 'term'
+    return l
   end
   local name = vim.api.nvim_buf_get_name(buf)
   return name == '' and '[No Name]' or vim.fn.fnamemodify(name, ':t')
@@ -166,24 +203,124 @@ end
 --           {byte0, byte1, group} highlight ranges, painted into the overlay
 --   bodies: winbar string for row 2 (inline %#..# highlights)
 --   clicks: {d0, d1, x0, x1, buf} display-column ranges per tab (0-based), row 2
+-- Overflow handling ----------------------------------------------------------
+
+-- Display columns of per-tab chrome around the label: '│ ' + ' × │'.
+local TAB_PAD = 6
+-- Crowded tabs shrink together (Chrome-style) down to this many label columns;
+-- below that the strip scrolls around the active tab instead.
+local MIN_LABEL = 6
+
+-- Edge indicator for `n` tabs hidden off the left (dir -1) / right (dir 1).
+local function ind_text(n, dir)
+  return dir < 0 and (' ‹' .. n .. ' ') or (' ' .. n .. '› ')
+end
+
 local function build(win, role, width)
   local cur = vim.api.nvim_win_get_buf(win)
   local top, thl, bodies, clicks = {}, {}, {}, {}
   local disp, tb = 0, 0 -- display column / tops byte cursor
+  local bufs = buffers_for(role)
+  local labels, widths, natural = {}, {}, 0
+  for i, b in ipairs(bufs) do
+    labels[i] = label(b, role)
+    widths[i] = dw(labels[i])
+    natural = natural + widths[i] + TAB_PAD
+  end
+
   -- Inset the tabs by config.lead columns so they start part way in, framed by
   -- the separator pattern. Row 1 (the tab-tops row) gets plain spaces -- it never
   -- carries the pattern -- while row 2 (the title row) gets the celestial fill,
   -- so the pattern shows to the LEFT of the tabs just as it does to their right.
-  local lead = M.config.lead or 0
+  -- The inset is the FIRST thing overflow eats: it gives way column-for-column
+  -- to keep the tabs at natural width, and labels only start shrinking once
+  -- it's gone.
+  local lead = math.min(M.config.lead or 0, math.max(0, width - natural))
   if lead > 0 then
     top[#top + 1] = string.rep(' ', lead)
     tb = lead
     bodies[#bodies + 1] = '%#PaneTabFill#' .. esc(pattern(lead))
     disp = lead
   end
-  for _, b in ipairs(buffers_for(role)) do
+  local avail = width - lead
+
+  -- Shrink to fit: the largest per-label cap at which every tab still fits.
+  -- Crowding narrows ALL tabs together before anything gets hidden.
+  local cap = 0
+  for _, w in ipairs(widths) do
+    cap = math.max(cap, w)
+  end
+  local function fits(c)
+    local t = 0
+    for _, w in ipairs(widths) do
+      t = t + math.min(w, c) + TAB_PAD
+    end
+    return t <= avail
+  end
+  while cap > MIN_LABEL and not fits(cap) do
+    cap = cap - 1
+  end
+
+  -- Scroll window: when even minimum-width tabs overflow, show a contiguous
+  -- run around the active tab and put hidden-count indicators at the edges.
+  -- Grown a tab at a time on alternating sides so the active tab stays roughly
+  -- centred; every candidate is costed WITH the indicators it would need, so
+  -- the finished strip never exceeds the pane.
+  local first, last = 1, #bufs
+  if #bufs > 0 and not fits(cap) then
+    local idx = 1
+    for i, b in ipairs(bufs) do
+      if b == cur then
+        idx = i
+        break
+      end
+    end
+    local function used(f, l)
+      local t = 0
+      for i = f, l do
+        t = t + math.min(widths[i], cap) + TAB_PAD
+      end
+      if f > 1 then
+        t = t + dw(ind_text(f - 1, -1))
+      end
+      if l < #bufs then
+        t = t + dw(ind_text(#bufs - l, 1))
+      end
+      return t
+    end
+    first, last = idx, idx
+    local grew = true
+    while grew do
+      grew = false
+      if last < #bufs and used(first, last + 1) <= avail then
+        last, grew = last + 1, true
+      end
+      if first > 1 and used(first - 1, last) <= avail then
+        first, grew = first - 1, true
+      end
+    end
+    -- Degenerate pane: even the lone active tab (plus indicators) overflows at
+    -- MIN_LABEL, so squeeze its label below the usual floor rather than clip.
+    while cap > 1 and used(first, last) > avail do
+      cap = cap - 1
+    end
+  end
+
+  -- '‹N' hidden-count indicator (clickable: steps to the previous tab).
+  if first > 1 then
+    local t = ind_text(first - 1, -1)
+    local cell = string.rep(' ', dw(t))
+    top[#top + 1] = cell
+    tb = tb + #cell
+    bodies[#bodies + 1] = '%#PaneTabMore#' .. esc(t)
+    clicks[#clicks + 1] = { d0 = disp, d1 = disp + dw(t), nav = -1 }
+    disp = disp + dw(t)
+  end
+
+  for i = first, last do
+    local b = bufs[i]
     local g = b == cur and 'PaneTabTop' or 'PaneTabTopNC'
-    local name = ' ' .. label(b, role) .. ' '
+    local name = ' ' .. fit_label(labels[i], cap) .. ' '
     local body = name .. CLOSE .. ' ' -- ' name × '
     local bw = dw(body)
 
@@ -202,6 +339,17 @@ local function build(win, role, width)
     clicks[#clicks + 1] = { d0 = disp, d1 = disp + bw + 2, x0 = xd, x1 = xd + dw(CLOSE), buf = b }
 
     disp = disp + bw + 2
+  end
+
+  -- 'N›' hidden-count indicator (clickable: steps to the next tab).
+  if last < #bufs then
+    local t = ind_text(#bufs - last, 1)
+    local cell = string.rep(' ', dw(t))
+    top[#top + 1] = cell
+    tb = tb + #cell
+    bodies[#bodies + 1] = '%#PaneTabMore#' .. esc(t)
+    clicks[#clicks + 1] = { d0 = disp, d1 = disp + dw(t), nav = 1 }
+    disp = disp + dw(t)
   end
 
   -- Fill the leftover width with the celestial pattern (row 2 only).
@@ -402,12 +550,19 @@ function M._click()
   local col = mp.wincol - 1
   for _, c in ipairs(ov.clicks[win] or {}) do
     if col >= c.d0 and col < c.d1 then
-      local buf = c.buf
-      local close = col >= c.x0 and col < c.x1
+      local buf, nav = c.buf, c.nav
+      local close = not nav and col >= c.x0 and col < c.x1
       -- Defer the switch: this is called from an <expr> mapping, where changing
       -- the window/buffer is blocked by textlock (E565).
       vim.schedule(function()
         if not vim.api.nvim_win_is_valid(win) then
+          return
+        end
+        if nav then
+          -- Overflow indicator: focus the pane, then step one tab towards the
+          -- hidden side (the scroll window follows the active tab).
+          pcall(vim.api.nvim_set_current_win, win)
+          M.nav(nav)
           return
         end
         if close then
@@ -537,6 +692,7 @@ local function apply_hl()
   vim.api.nvim_set_hl(0, 'PaneTabTopNC', { fg = c.fg, bg = 'NONE' })
   vim.api.nvim_set_hl(0, 'PaneTabClose', { fg = c.close, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabFill', { fg = c.fg, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'PaneTabMore', { fg = c.active, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabBar', { bg = 'NONE' })
 end
 
@@ -581,6 +737,36 @@ function M.setup()
     'TermOpen',
     'BufWritePost',
   }, { group = group, callback = schedule })
+
+  -- Terminal-title watcher: term_title changes fire no autocmd, so poll the
+  -- label cache once a second and repaint (tops overlay via the frameclock,
+  -- title row via redrawstatus) ONLY when a label actually changed. Buffers
+  -- that vanished are dropped from the cache on the same pass.
+  local title_timer = vim.uv.new_timer()
+  title_timer:start(
+    1000,
+    1000,
+    vim.schedule_wrap(function()
+      local changed, seen = false, {}
+      for _, b in ipairs(buffers_for('terms')) do
+        seen[b] = true
+        local l = term_label(b)
+        if term_labels[b] ~= l then
+          term_labels[b] = l
+          changed = true
+        end
+      end
+      for b in pairs(term_labels) do
+        if not seen[b] then
+          term_labels[b] = nil
+        end
+      end
+      if changed then
+        schedule()
+        vim.cmd('redrawstatus!')
+      end
+    end)
+  )
 
   -- THE global left-button router. Every clickable UI region is handled here,
   -- in one mapping: two modules each mapping <LeftMouse> globally would clobber

@@ -1,5 +1,8 @@
 vim.opt.cmdheight = 0
 vim.opt.number = true
+-- Never reserve the 2-cell sign gutter; gitsigns/diagnostic marks stay out of
+-- view so text sits flush left of the numbers.
+vim.opt.signcolumn = 'no'
 vim.opt.title = true
 vim.opt.autoindent = true
 vim.opt.smartindent = true
