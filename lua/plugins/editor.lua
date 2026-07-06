@@ -73,6 +73,10 @@ return {
           -- restores this width on demand.
           width = require('baseline.layout').TREE_WIDTH,
           preserve_window_proportions = true,
+          -- The default 'yes' reserves 2 blank cells left of every tree line
+          -- (nothing places signs there in this setup); 'no' keeps the tree
+          -- flush against the frame's single breathing-gap column.
+          signcolumn = 'no',
         },
       })
 

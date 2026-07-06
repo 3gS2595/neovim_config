@@ -3,9 +3,11 @@
 --   Row 1 (overlay): ╭──────╮╭────╮                 <- on the free row ABOVE the pane
 --   Row 2 (winbar):  │ a.lua ×││ b ×│ <celestial pattern fills the rest>
 --
--- Row 2 is the native winbar (baseline.winbar sets a single global 'winbar'
--- whose %{%...%} expression Neovim evaluates per-window, with
--- vim.g.statusline_winid naming the window being drawn -- see M.winbar below):
+-- Row 2 is the native winbar (baseline.winbar applies one shared %{%...%}
+-- expression WINDOW-LOCALLY to every content pane -- the global 'winbar' stays
+-- empty so chrome windows like the tree can truly have no row -- and Neovim
+-- evaluates it per-window, with vim.g.statusline_winid naming the window
+-- being drawn -- see M.winbar below):
 -- the tab sides + title + × close button, plus the heart/celestial pattern
 -- filling the leftover width. Neovim genuinely RESERVES the winbar row, so the
 -- pane's buffer text starts on the row below it -- nothing covers content.
@@ -612,9 +614,17 @@ function M.setup()
   -- start a visual selection from the 1-cell wiggle almost every click ships
   -- with. A press that fell through clears the flag, so dragging in pane
   -- content still selects text normally.
+  --
+  -- A press consumed on a tab TITLE row additionally arms `drag`: dragging
+  -- that row moves the pane's top boundary, matching the native separator
+  -- drag you already get on the tab-tops row directly above it. {win, row} =
+  -- the grabbed pane plus the last mouse screen row handled, so a wiggle
+  -- within one cell schedules nothing.
   local swallowed = false
+  local drag = nil
   local function route(key)
     local mp = vim.fn.getmousepos()
+    drag = nil
     if
       mp.winid ~= 0
       and vim.api.nvim_win_is_valid(mp.winid)
@@ -630,6 +640,7 @@ function M.setup()
     end
     if M._click() then
       swallowed = true
+      drag = { win = mp.winid, row = mp.screenrow }
       return ''
     end
     swallowed = false
@@ -653,9 +664,36 @@ function M.setup()
     end, { expr = true, desc = 'Left-click router (portrait / pane tabs / Claude)' })
   end
   vim.keymap.set({ 'n', 'i', 'v', 't' }, '<LeftDrag>', function()
-    return swallowed and '' or '<LeftDrag>'
-  end, { expr = true, desc = 'Swallow drags of consumed clicks' })
+    if not swallowed then
+      return '<LeftDrag>'
+    end
+    local mp = vim.fn.getmousepos()
+    if drag and mp.screenrow ~= drag.row then
+      drag.row = mp.screenrow
+      local win, row = drag.win, mp.screenrow
+      -- Deferred: moving window boundaries is blocked inside an <expr> mapping.
+      vim.schedule(function()
+        if not vim.api.nvim_win_is_valid(win) then
+          return
+        end
+        local above = vim.api.nvim_win_call(win, function()
+          return vim.fn.win_getid(vim.fn.winnr('k'))
+        end)
+        if above == 0 or above == win then
+          return -- top-edge pane: no boundary above to move
+        end
+        -- Put the grabbed title row on the mouse's screen row: the boundary
+        -- above the pane sits one row higher, and nvim_win_get_position's
+        -- 0-based row IS that boundary's 1-based screen row. Computed as an
+        -- absolute target, not a delta, so a drag past the min-height clamp
+        -- doesn't accumulate error on the way back.
+        vim.fn.win_move_statusline(above, row - 1 - vim.api.nvim_win_get_position(win)[1])
+      end)
+    end
+    return ''
+  end, { expr = true, desc = 'Swallow drags of consumed clicks; tab-row drags resize' })
   vim.keymap.set({ 'n', 'i', 'v', 't' }, '<LeftRelease>', function()
+    drag = nil
     if swallowed then
       swallowed = false
       return ''

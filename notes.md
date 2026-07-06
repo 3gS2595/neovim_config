@@ -30,5 +30,11 @@
 
 
  - oif too small becomes only claude with adiitional secondary top tab o switch between file/code and claude
- - tab switching is broken
- 
+ - tab switching is brokeGn
+
+- nvim tree expands when mouse is over it to fit content
+- responsive panel sizing
+- responsive terminal re print if width to small and untouched
+- remove line c oloring on all panes except code
+- both tab lines work to drag resize
+

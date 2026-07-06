@@ -229,15 +229,19 @@ local function make_edge(side)
   if not ok then
     return nil
   end
+  -- baseline.winbar leaves tagged edge windows alone: the winbar values below
+  -- are ours, and its per-window expression must never overwrite them.
+  pcall(api.nvim_win_set_var, win, 'banner_edge', true)
   local wo = vim.wo[win]
   wo.winfixwidth = true
-  -- 'winbar' is global-local: an empty LOCAL value falls back to the global
-  -- winbar expression, which reserves a blank row at the window's top and
-  -- pushes the hearts one row down. Set an explicit 1-cell value instead --
-  -- for the right edge that row IS the frame's top corner heart, aligned with
-  -- the tab rows' heart-fill line; the left edge keeps it blank so the
-  -- portrait above the tree gets no border (paint_left_edge swaps the heart
-  -- in when the column runs full height with no tree to stop at).
+  -- The winbar row must EXIST here: it aligns the frame's top with the tab
+  -- rows' heart-fill line. The global 'winbar' is empty (baseline.winbar
+  -- applies its expression window-locally), so an empty local value would drop
+  -- the row and shift the hearts up one -- set an explicit 1-cell value. For
+  -- the right edge that row IS the frame's top corner heart; the left edge
+  -- keeps it blank so the portrait above the tree gets no border
+  -- (paint_left_edge swaps the heart in when the column runs full height with
+  -- no tree to stop at).
   wo.winbar = side == 'right' and '%#BannerVSep#' .. M.config.heart or ' '
   wo.winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
   wo.number = false

@@ -4,6 +4,12 @@
 -- (code/terminal), the heart banner fallback everywhere else. Replaces
 -- lualine's `winbar`/`inactive_winbar` tables now that lualine is gone.
 --
+-- The expression is applied WINDOW-LOCALLY (M.apply), never via the global
+-- 'winbar': 'winbar' is global-local, so with a global expression EVERY window
+-- reserves the row and an empty local value silently falls back to the global
+-- -- the file tree and portrait squares were stuck with a blank top row they
+-- could not opt out of. With the global left empty, '' really means "no row".
+--
 -- vim.g.statusline_winid is Neovim's documented way to know which window a
 -- statusline/winbar %{%...%} expression is being evaluated FOR --
 -- nvim_get_current_win() would just return the globally focused window,
@@ -71,10 +77,67 @@ function M.render()
   return (left ~= '' and left .. ' ' or '') .. tabs
 end
 
-function M.setup()
-  vim.o.winbar = "%{%v:lua.require('baseline.winbar').render()%}"
+local EXPR = "%{%v:lua.require('baseline.winbar').render()%}"
 
+-- The local winbar `win` should carry:
+--   nil  -> leave the window alone: floats (they never render a global winbar,
+--           and plugins own their floats' options) and the banner edge windows
+--           (baseline.banners sets its own 1-cell values there -- the row is
+--           the frame's top corner)
+--   ''   -> no row: the file tree and portrait squares, so their content
+--           starts right under the tree box's heart cap
+--   EXPR -> everything else (tabs on tagged panes, banner/diag elsewhere)
+local function desired(win)
+  if vim.api.nvim_win_get_config(win).relative ~= '' then
+    return nil
+  end
+  local ok, is_edge = pcall(vim.api.nvim_win_get_var, win, 'banner_edge')
+  if ok and is_edge then
+    return nil
+  end
+  local ft = vim.bo[vim.api.nvim_win_get_buf(win)].filetype
+  if ft == 'NvimTree' or ft == 'portrait' then
+    return ''
+  end
+  return EXPR
+end
+
+-- (Re)apply the local winbar for `win`. Wired to the autocmds in M.setup; the
+-- case that makes this load-bearing is nvim_win_set_buf, which RESETS the
+-- window-local 'winbar' (baseline.panetabs.close_buf swaps buffers with it) --
+-- the BufWinEnter it fires routes back here to restore the row.
+function M.apply(win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  local want = desired(win)
+  if want and vim.api.nvim_get_option_value('winbar', { scope = 'local', win = win }) ~= want then
+    vim.api.nvim_set_option_value('winbar', want, { scope = 'local', win = win })
+  end
+end
+
+function M.setup()
   local group = vim.api.nvim_create_augroup('BaselineWinbar', { clear = true })
+
+  -- Track the row's presence per window. Splits inherit the local value on
+  -- their own; these cover fresh windows, buffers swapped into existing ones
+  -- (BufWinEnter also fires after nvim_win_set_buf's option reset, see
+  -- M.apply), late role changes (TermOpen) and late filetypes (the tree /
+  -- portrait buffers get their ft after first display).
+  vim.api.nvim_create_autocmd(
+    { 'WinNew', 'BufWinEnter', 'TermOpen', 'FileType', 'CmdwinEnter' },
+    {
+      group = group,
+      callback = function(args)
+        for _, win in ipairs(vim.fn.win_findbuf(args.buf)) do
+          M.apply(win)
+        end
+      end,
+    }
+  )
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    M.apply(win)
+  end
   -- Neovim redraws the winbar on its own for most normal editing (typing,
   -- cursor moves, buffer/window switches) AND whenever a window is resized --
   -- the winbar expression is re-evaluated at the new width, so WinResized /
@@ -90,20 +153,6 @@ function M.setup()
     group = group,
     callback = function()
       vim.cmd('redrawstatus!')
-    end,
-  })
-
-  -- Keep the file tree's winbar blank (no heart banner/tab row over it), the
-  -- same treatment baseline.portrait already gives its own square panes
-  -- directly (vim.wo[win].winbar = ''), which this doesn't need to duplicate.
-  vim.api.nvim_create_autocmd('FileType', {
-    group = group,
-    pattern = 'NvimTree',
-    callback = function(args)
-      local win = vim.fn.bufwinid(args.buf)
-      if win ~= -1 then
-        vim.wo[win].winbar = ''
-      end
     end,
   })
 end
