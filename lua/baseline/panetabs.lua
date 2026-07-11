@@ -34,7 +34,9 @@ M.config = {
   fg = '#ff5f87', -- inactive tab + pattern fill colour
   active = '#ff6600', -- active tab
   close = '#ff5555', -- × button
-  fill = '♡ ', -- repeated to fill row 2 beside the tabs
+  fill = '♡──', -- repeated to fill row 2 beside the tabs (2 dashes per gap:
+  -- terminal cells are ~2x taller than wide, so a single dash reads shorter
+  -- than the single-row '│' used in banners.lua's vertical separators)
   -- Inset the tabs by this many display columns, so the separator pattern shows
   -- to their LEFT too (a small gap from the pane edge before the first tab),
   -- matching the trailing fill. 0 = tabs flush against the left edge.

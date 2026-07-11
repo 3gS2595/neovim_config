@@ -25,7 +25,6 @@ end
 vim.opt.rtp:prepend(lazypath)
 
 require('lazy').setup('plugins', {
-  install = { colorscheme = { 'wildcharm-redux' } },
   change_detection = { notify = false },
   -- image.nvim uses the magick CLI (processor='magick_cli'), so it needs no
   -- luarock. Disable lazy's luarocks/hererocks support so its build step doesn't
@@ -33,7 +32,6 @@ require('lazy').setup('plugins', {
   rocks = { enabled = false },
 })
 
-vim.cmd.colorscheme('wildcharm-redux')
 vim.api.nvim_set_hl(0, "Normal", { bg = "none" })
 vim.api.nvim_set_hl(0, "NormalFloat", { bg = "none" })
 vim.api.nvim_set_hl(0, "StatusLine", { bg = "none" })

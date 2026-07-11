@@ -105,6 +105,10 @@ local state = {
   -- gate with M.hold_reveal() before the splash is shown; the 'SplashClosed' autocmd
   -- below reopens it once the overlay is gone, so every pane appears together.
   reveal = true,
+  -- Signature of the float rects currently clipping the heads (see the float
+  -- occlusion block): check_occlusion() re-clips the placements only when this
+  -- actually changes, so window-event storms cost nothing while it's stable.
+  occ_sig = '',
 }
 
 local uv = vim.uv or vim.loop
@@ -550,11 +554,88 @@ function M.tree_win()
   return (state.tree and api.nvim_win_is_valid(state.tree)) and state.tree or nil
 end
 
--- Show pose (yi,pi) on `pane`: crop its cell out of the sheet and scale it into the
--- pane's box via the generic placement above. Re-placing THIS PANE's placement id
--- (over the shared image id) REPLACES only this pane's head -- the other is untouched.
--- The head sits BELOW text (zindex -1) and its pane is a blank scratch buffer, so it
--- shows through.
+-- float occlusion ------------------------------------------------------------
+--
+-- A Neovim floating window CANNOT cover the head, whatever its zindex: kitty
+-- images are composited by the TERMINAL, and this config strips backgrounds
+-- everywhere (transparent.nvim, NormalFloat bg=none), so a float's blank cells
+-- are glass in front of an image at z -1 -- the head bleeds straight through a
+-- Telescope popup. Neither can the protocol's "under non-default backgrounds"
+-- deep-z rule help: transparent floats ARE default-background. So the clipping
+-- is done HERE: each head is drawn as the pane box MINUS every overlapping
+-- float, one cropped placement per visible rect -- floats carve sections out of
+-- the portrait exactly the way they cover text windows.
+
+-- A float's border row/column lives OUTSIDE its reported position/size; pad so
+-- the head doesn't peek out from behind the border glyphs (their cell
+-- backgrounds are transparent here too, only the strokes would cover it).
+local OCC_PAD = 1
+
+-- Screen rects ({row,col,width,height}) of every float that should clip the
+-- head. Floats BELOW zindex 50 are ignored: this config's own chrome is floats
+-- (banners' edge frame at 30/36, panetabs' top row at 35) hugging the very
+-- edges the portrait sits on, and counting them would clip the head
+-- permanently. banners.lua deliberately keeps chrome below "typical plugin
+-- floats" (50 is Neovim's float default, what telescope/noice use), so that
+-- boundary already separates decoration from real popups.
+local function occluder_rects()
+  local rects = {}
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local cfg = api.nvim_win_get_config(w)
+    if cfg.relative ~= '' and not cfg.hide and (cfg.zindex or 50) >= 50 then
+      local pos = api.nvim_win_get_position(w)
+      rects[#rects + 1] = {
+        row = pos[1] - OCC_PAD,
+        col = pos[2] - OCC_PAD,
+        width = api.nvim_win_get_width(w) + 2 * OCC_PAD,
+        height = api.nvim_win_get_height(w) + 2 * OCC_PAD,
+      }
+    end
+  end
+  return rects
+end
+
+-- Subtract every occluder from box `g`: the visible remainder as a list of
+-- disjoint rects (possibly empty). Classic rectangle splitting -- each occluder
+-- carves every rect it touches into up to 4 strips (above/below/left/right).
+local function visible_rects(g, occs)
+  local rects = { { row = g.row, col = g.col, width = g.width, height = g.height } }
+  for _, o in ipairs(occs) do
+    local out = {}
+    for _, r in ipairs(rects) do
+      local top, bot = math.max(o.row, r.row), math.min(o.row + o.height, r.row + r.height)
+      local left, right = math.max(o.col, r.col), math.min(o.col + o.width, r.col + r.width)
+      if top >= bot or left >= right then
+        out[#out + 1] = r -- no overlap: keep whole
+      else
+        if top > r.row then
+          out[#out + 1] = { row = r.row, col = r.col, width = r.width, height = top - r.row }
+        end
+        if bot < r.row + r.height then
+          out[#out + 1] = { row = bot, col = r.col, width = r.width, height = r.row + r.height - bot }
+        end
+        if left > r.col then
+          out[#out + 1] = { row = top, col = r.col, width = left - r.col, height = bot - top }
+        end
+        if right < r.col + r.width then
+          out[#out + 1] = { row = top, col = right, width = r.col + r.width - right, height = bot - top }
+        end
+      end
+    end
+    rects = out
+  end
+  return rects
+end
+
+-- Show pose (yi,pi) on `pane`: crop its cell out of the sheet and scale it into
+-- the pane's box -- or, when floats overlap the pane, into each visible rect of
+-- it (see the float occlusion block above). Slice k re-uses placement id
+-- base*SLICE_STRIDE+k over the shared image id, so re-placing REPLACES the same
+-- slice in place (pose changes stay flicker-free) and stale slices past the new
+-- count are deleted. The head sits BELOW text (zindex -1) and its pane is a
+-- blank scratch buffer, so it shows through.
+local SLICE_STRIDE = 64 -- max slices per pane; keeps slice ids unique across panes
+
 local function kitty_show(pane, yi, pi)
   local g = pane.sgeo
   if not g then
@@ -562,13 +643,35 @@ local function kitty_show(pane, yi, pi)
     pane.sgeo = g -- cache back; this runs per pose change
   end
   local cw, ch = state.cell[1], state.cell[2]
-  M.kitty_place(
-    M.config.image_id,
-    pane.placement_id,
-    { x = yi * cw, y = pi * ch, w = cw, h = ch },
-    { col = g.col, row = g.row, cols = g.width, rows = g.height },
-    M.config.zindex
-  )
+  local rects = visible_rects(g, occluder_rects())
+  local n = 0
+  for _, r in ipairs(rects) do
+    if n >= SLICE_STRIDE - 1 then
+      break -- slice-id space exhausted (never in practice); drop the leftovers
+    end
+    n = n + 1
+    -- Crop the source proportionally: this slice covers a fraction of the g.width
+    -- x g.height cell box, so it shows the same fraction of the pose's cw x ch
+    -- source pixels. Shared edges go through the same floor(), so adjacent
+    -- slices meet seamlessly in source space.
+    local x0 = math.floor((r.col - g.col) / g.width * cw)
+    local x1 = math.floor((r.col + r.width - g.col) / g.width * cw)
+    local y0 = math.floor((r.row - g.row) / g.height * ch)
+    local y1 = math.floor((r.row + r.height - g.row) / g.height * ch)
+    M.kitty_place(
+      M.config.image_id,
+      pane.placement_id * SLICE_STRIDE + n,
+      { x = yi * cw + x0, y = pi * ch + y0, w = math.max(1, x1 - x0), h = math.max(1, y1 - y0) },
+      { col = r.col, row = r.row, cols = r.width, rows = r.height },
+      M.config.zindex
+    )
+  end
+  -- A fully covered pane leaves n = 0: every slice below gets deleted and the
+  -- head is simply gone until a float event re-clips it back in.
+  for k = n + 1, pane.slices or 0 do
+    M.kitty_remove(M.config.image_id, pane.placement_id * SLICE_STRIDE + k)
+  end
+  pane.slices = n
 end
 
 -- Free the sheet from the terminal (d=A frees image DATA, not just placements, so it
@@ -621,6 +724,31 @@ function M.reveal_now()
   for _, pane in ipairs(state.panes) do
     if pane.pose then
       kitty_show(pane, pane.pose[1], pane.pose[2])
+    end
+  end
+end
+
+-- Re-clip the heads after a window event: if the set of occluding float rects
+-- changed, repaint every pane -- kitty_show recomputes the visible slices from
+-- the live float list on every paint, so a repaint IS the re-clip. Steady-state
+-- calls (a float sitting still, or none around) compare a signature string and
+-- send no escapes.
+function M.check_occlusion()
+  if not (state.ready and state.reveal) then
+    return
+  end
+  local parts = {}
+  for _, o in ipairs(occluder_rects()) do
+    parts[#parts + 1] = o.row .. ':' .. o.col .. ':' .. o.width .. ':' .. o.height
+  end
+  local sig = table.concat(parts, '|')
+  if sig == state.occ_sig then
+    return
+  end
+  state.occ_sig = sig
+  for _, pane in ipairs(state.panes) do
+    if pane.pose then
+      M.render_pose(pane, pane.pose[1], pane.pose[2])
     end
   end
 end
@@ -1076,6 +1204,52 @@ local function setup_autocmds()
       end
     end,
   })
+  -- Re-clip the heads around floats (Telescope, lazy.nvim, ...) as they open,
+  -- move and close -- see the float-occlusion block above kitty_show.
+  -- Deferred a tick: at WinNew the float hasn't been positioned yet, and at
+  -- WinClosed the window is still alive until the event finishes; a scheduled
+  -- check sees the settled layout either way. WinEnter/WinResized catch floats
+  -- that move or get reconfigured after they open.
+  api.nvim_create_autocmd({ 'WinNew', 'WinClosed', 'WinEnter', 'WinResized' }, {
+    group = group,
+    callback = function()
+      vim.schedule(M.check_occlusion)
+    end,
+  })
+  -- nvim-notify is invisible to the events above: it opens its floats with
+  -- noautocmd=true, so no WinNew ever announces a toast and the head bleeds
+  -- straight through it (transparent floats are glass, see the occlusion
+  -- block). The notify BUFFER still fires FileType, but the WINDOW only opens
+  -- on the plugin's next animator tick and then slides while the stack
+  -- settles, so one deferred check would race it. Instead FileType starts a
+  -- short poll: check_occlusion is signature-diffed (steady ticks send no
+  -- escapes), and the timer stops once no notify float is left -- the final
+  -- tick, plus the WinClosed above, restores the full head.
+  local notify_poll = assert(vim.uv.new_timer())
+  local function notify_float_alive()
+    for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+      local cfg = api.nvim_win_get_config(w)
+      if cfg.relative ~= '' and vim.bo[api.nvim_win_get_buf(w)].filetype == 'notify' then
+        return true
+      end
+    end
+    return false
+  end
+  api.nvim_create_autocmd('FileType', {
+    group = group,
+    pattern = 'notify',
+    callback = function()
+      local ticks = 0 -- grace before the alive-check: the float opens ~a frame after us
+      notify_poll:start(50, 50, vim.schedule_wrap(function()
+        ticks = ticks + 1
+        M.check_occlusion()
+        if ticks > 4 and not notify_float_alive() then
+          notify_poll:stop()
+        end
+      end))
+    end,
+  })
+
   -- Reopen the reveal gate once the startup splash overlay is gone, painting every
   -- pane's already-tracked pose in one frame. `once` because a fresh 'Portrait'
   -- group (and gate) is created per attach, so a stale listener can't fire twice.

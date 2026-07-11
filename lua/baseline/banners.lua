@@ -33,7 +33,10 @@ local build_cache = {}
 function M.build(width)
   local line = build_cache[width]
   if not line then
-    line = width >= 3 and string.rep(' ' .. M.config.heart .. ' ', math.floor(width / 3)) or ''
+    -- Two '─' per gap, not one: terminal cells are roughly twice as tall as
+    -- wide, so a single-column dash reads shorter than the single-row '│'
+    -- used in the vertical separators (heart_lines below) unless doubled.
+    line = width >= 4 and string.rep(M.config.heart .. '──', math.floor(width / 3)) or ''
     build_cache[width] = line
   end
   return line
@@ -59,19 +62,25 @@ end
 -- claimed, and anything beyond it is closed afterwards.
 local overlay = { enabled = true, pool = {}, used = 0, busy = false }
 
--- Heart fill for a float: a column of single hearts when it is 1 column wide,
--- otherwise a '♡ ' tiled row (the horizontal window-edge / tree-cap rows).
+-- Heart fill for a float: hearts alternating with '│' down a 1-column
+-- float, or with '──' across a '♡──' tiled row (the horizontal window-edge /
+-- tree-cap rows). Two dashes per gap, not one -- terminal cells are roughly
+-- twice as tall as wide, so a single-column dash reads shorter than the
+-- single-row '│' used vertically unless doubled.
 local function heart_lines(width, height)
   if width == 1 then
     local lines = {}
     for i = 1, height do
-      lines[i] = M.config.heart
+      lines[i] = (i % 2 == 1) and M.config.heart or '│'
     end
     return lines
   end
-  local line = string.rep(M.config.heart .. ' ', math.floor(width / 2))
-  if width % 2 == 1 then
+  local line = string.rep(M.config.heart .. '──', math.floor(width / 3))
+  local rem = width % 3
+  if rem == 1 then
     line = line .. M.config.heart
+  elseif rem == 2 then
+    line = line .. M.config.heart .. '─'
   end
   return { line }
 end
@@ -191,7 +200,7 @@ local function paint_left_edge(from)
   local buf = api.nvim_win_get_buf(win)
   local lines = {}
   for i = 1, 500 do
-    lines[i] = i < from and '' or M.config.heart
+    lines[i] = i < from and '' or ((i - from) % 2 == 0 and M.config.heart or '│')
   end
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -214,7 +223,7 @@ local function make_edge(side)
   vim.bo[buf].swapfile = false
   local hearts = {}
   for i = 1, 500 do -- far more rows than any screen; EOB '~' never shows
-    hearts[i] = M.config.heart
+    hearts[i] = (i % 2 == 1) and M.config.heart or '│'
   end
   api.nvim_buf_set_lines(buf, 0, -1, false, hearts)
   vim.bo[buf].modifiable = false
