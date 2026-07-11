@@ -105,6 +105,11 @@ local state = {
   -- gate with M.hold_reveal() before the splash is shown; the 'SplashClosed' autocmd
   -- below reopens it once the overlay is gone, so every pane appears together.
   reveal = true,
+  -- Set by baseline.sidebar while the tree column is collapsed: the head is
+  -- removed from the terminal and no pose is painted, so the 1-cell sliver shows
+  -- no squished head. Independent of `reveal` (the startup gate), so a collapse
+  -- during normal use doesn't tangle with splash reveal state.
+  hidden = false,
 }
 
 local uv = vim.uv or vim.loop
@@ -596,10 +601,28 @@ function M.render_pose(pane, yi, pi)
   if not state.transmitted and not transmit_sheet() then
     return -- sheet missing / no kitty -> leave the panes blank
   end
-  if not state.reveal then
+  if not state.reveal or state.hidden then
     return
   end
   kitty_show(pane, yi, pi)
+end
+
+-- Hide/show every head, for baseline.sidebar's tree-column collapse. Hiding
+-- removes the placements from the terminal (the sheet stays resident, so showing
+-- is a cheap re-place); each pane keeps tracking the cursor while hidden, so the
+-- heads are at the right pose the instant they reappear. A no-op without kitty.
+function M.set_hidden(hidden)
+  state.hidden = hidden and true or false
+  if not (state.ready and state.transmitted) then
+    return
+  end
+  for _, pane in ipairs(state.panes) do
+    if state.hidden then
+      M.kitty_remove(M.config.image_id, pane.placement_id)
+    elseif pane.pose then
+      M.render_pose(pane, pane.pose[1], pane.pose[2])
+    end
+  end
 end
 
 -- Close the reveal gate: the sheet still transmits and panes still size/track the
@@ -1182,6 +1205,49 @@ function M.setup_center(center)
   pcall(api.nvim_set_option_value, 'winfixheight', false, { win = center })
   attach_column()
   api.nvim_set_current_win(center)
+end
+
+-- The portrait square window (the head pane), or nil. baseline.sidebar closes it
+-- when it FULLY collapses the tree column (so the column stops reserving its own
+-- separator and merges into the frame's), and hands a fresh container to
+-- M.rebuild_column to restore it.
+function M.square_win()
+  local pane = state.panes[1]
+  return (pane and pane.square and api.nvim_win_is_valid(pane.square)) and pane.square or nil
+end
+
+-- Rebuild the tree column inside `container` (an empty window that becomes the file
+-- tree): re-host the existing head pane on a fresh square split ABOVE it, and reopen
+-- nvim-tree BELOW. Used by baseline.sidebar to restore the column it fully CLOSED on
+-- collapse. Mirrors setup_center but reuses state.panes[1] instead of add_pane, so the
+-- engine (detection, sheet transmit, autocmds, mouse) keeps running untouched.
+function M.rebuild_column(container)
+  local pane = state.panes[1]
+  if not pane then
+    return M.setup_center(container) -- nothing to reuse: build fresh
+  end
+  api.nvim_set_current_win(container)
+  vim.cmd('aboveleft split')
+  local top = api.nvim_get_current_win()
+  local sbuf = scratch()
+  api.nvim_win_set_buf(top, sbuf)
+  vim.bo[sbuf].filetype = 'portrait'
+  blank_win(top)
+  vim.wo[top].winbar = ''
+  vim.wo[top].winfixheight = true
+  -- Re-host the pane on the new square; drop cached geometry/pose so it re-derives.
+  pane.square = top
+  pane.sgeo, pane.pose, pane.cur, pane.target = nil, nil, nil, nil
+
+  api.nvim_set_current_win(container)
+  require('nvim-tree.api').tree.open({ current_window = true })
+  state.tree = container
+  pcall(api.nvim_set_option_value, 'winfixwidth', false, { win = container })
+  pcall(api.nvim_set_option_value, 'winfixheight', false, { win = container })
+
+  state.hidden = false
+  enforce_column()
+  redraw(pane)
 end
 
 -- Drop the sheet from the terminal and reset every pane's geometry, so a rebuilt atlas

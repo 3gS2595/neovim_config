@@ -385,7 +385,7 @@ local function redraw()
         -- the ╭──╮ tab-tops overlay lives above it on the tabline row, which
         -- stays clear of separator glyphs.)
         -- If a wider pane sits below this separator spanning across its column
-        -- (e.g. the full-width bottom terminal under the tree|code split), the
+        -- (e.g. a terminal split spanning under two columns), the
         -- vertical line otherwise dies a row short of that pane's horizontal
         -- heart divider -- across the inter-window divider row (which carries
         -- that pane's ╭──╮ tab-tops overlay) and onto its winbar, where a
@@ -425,12 +425,12 @@ local function redraw()
       end
 
       -- File-tree box. The tree sits directly below the portrait in the left
-      -- column, and directly above the bottom terminal that spans the whole left
-      -- area -- the separator loop's own line for the tree (extended down via
-      -- pane_below) already meets that terminal, so there is deliberately no
-      -- bottom heart row: the tree runs straight into the terminal. Only the
-      -- TOP seam (between the portrait and the tree) is left open by the
-      -- per-window loop -- add a heart row there so the box closes at the top.
+      -- column and runs down to the heart-filled statusline row (the column is
+      -- full height; the bottom terminal lives in the code column), so there is
+      -- deliberately no bottom heart row: the tree runs straight into the
+      -- statusline. Only the TOP seam (between the portrait and the tree) is
+      -- left open by the per-window loop -- add a heart row there so the box
+      -- closes at the top.
       --
       -- Draw on the blank inter-window divider row just above the tree (top-1)
       -- when one exists, so we cover the gap rather than eat a tree line. If the

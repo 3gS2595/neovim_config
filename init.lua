@@ -10,6 +10,7 @@ require('baseline.statusline').setup()
 require('baseline.winbar').setup()
 require('baseline.portrait').setup()
 require('baseline.layout').setup()
+require('baseline.sidebar').setup()
 require('baseline.splash_images').setup()
 require('baseline.scrollguard').setup()
 
