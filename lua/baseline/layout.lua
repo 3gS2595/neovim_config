@@ -27,6 +27,16 @@ local splash = require('baseline.splash')
 -- there's a single source of truth.
 M.TREE_WIDTH = 28
 
+-- Fixed default width for the Claude column. Optimal reading line length is
+-- 50-75 characters (~66 ideal); 80 terminal columns leaves Claude Code its few
+-- columns of borders/margins and lands its text inside that band.
+M.CLAUDE_WIDTH = 80
+
+-- The narrowest the code column may start at before panels yield instead:
+-- granting the tree column its fixed width must not squish the code view below
+-- this, or the tree starts collapsed and the code view takes the full left area.
+M.MIN_CODE_WIDTH = 80
+
 -- Remembered window handles and the sizes computed at startup, so :LayoutReset can
 -- restore the startup proportions on demand. Populated by fit_layout_to_fastfetch.
 -- Manual border drags overlay their own snapshot on top (claude_frac / tree_w /
@@ -76,7 +86,7 @@ function M.set_bottom(win)
 end
 
 -- Pin the tree column to the fixed default width, bounded only by the terminal's
--- OWN total width (never by the fastfetch-measured left_w) -- that's the whole
+-- OWN total width (never by the splash's measured width) -- that's the whole
 -- point of a fixed width: it must not shrink just because the splash logo happens
 -- to be narrow. Exposed standalone (not folded into apply_sizes) so build() can
 -- pin it immediately, synchronously, rather than waiting on the async fastfetch
@@ -109,26 +119,23 @@ local function snapshot_sizes()
   s.snap_cols, s.snap_lines = vim.o.columns, vim.o.lines
 end
 
--- Apply the startup pane sizes from layout_state: Claude takes everything outside
--- the left area, the tree column is the fixed default width, and the bottom terminal
--- is the splash height. Used both on first build and by :LayoutReset.
--- baseline.banners' edge frame consumes columns of its own (the heart columns +
--- their blank gap columns), so subtract its overhead too -- otherwise the left
--- area comes out narrower than the fastfetch-fitted left_w and the splash wraps.
+-- Apply the startup pane sizes from layout_state: Claude sits at its fixed
+-- reading width, the tree column is the fixed default width, and the bottom
+-- terminal is the splash height; the left area absorbs everything else. Used
+-- both on first build and by :LayoutReset.
 local function apply_sizes()
   local s = layout_state
   if not s then return end
   if vim.api.nvim_win_is_valid(s.claude) then
-    local edge = require('baseline.banners').edge_overhead()
     -- A manual-drag snapshot takes precedence: Claude keeps its dragged SHARE of
     -- the screen (clamped so the left area keeps its 20-col minimum). Without
-    -- one, the startup rule applies: the left area keeps the fastfetch-fitted
-    -- left_w and Claude absorbs the whole width change.
+    -- one, the startup rule applies: Claude holds its fixed reading width and
+    -- the left area absorbs the whole width change.
     local w
     if s.claude_frac then
       w = math.min(vim.o.columns - 20, math.floor(vim.o.columns * s.claude_frac + 0.5))
     else
-      w = vim.o.columns - s.left_w - 1 - edge
+      w = math.min(vim.o.columns - 20, M.CLAUDE_WIDTH)
     end
     pcall(vim.api.nvim_win_set_width, s.claude, math.max(1, w))
   end
@@ -230,29 +237,34 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
     end
     if count == 0 then return end
 
-    -- Width: the splash renders in the bottom terminal, which sits under the code
-    -- view only -- so the CODE column must be fastfetch's natural width, and the
-    -- left area is that plus the full-height tree column and its divider. Claude
-    -- takes the rest; cap so it keeps a usable minimum on a narrow screen (-1 for
-    -- the column divider). The tree column is the fixed M.TREE_WIDTH (no
-    -- content-based sizing), so it keeps its width and never resizes itself.
+    -- Width: Claude holds its fixed reading width (M.CLAUDE_WIDTH); the left
+    -- area -- tree column + code column -- absorbs everything else (-1 for the
+    -- column divider, minus the banner frame's own edge columns). baseline.banners'
+    -- edge frame consumes columns of its own (the heart columns + their blank gap
+    -- columns), so subtract its overhead too.
+    local edge = require('baseline.banners').edge_overhead()
+    local claude_w = math.min(vim.o.columns - 20, M.CLAUDE_WIDTH)
+    local left_w = math.max(20, vim.o.columns - claude_w - 1 - edge)
     local tree_w = (treecol and vim.api.nvim_win_is_valid(treecol))
         and vim.api.nvim_win_get_width(treecol)
       or M.TREE_WIDTH
-    local left_w = math.max(20, math.min(maxw + tree_w + 1, vim.o.columns - 20))
 
-    -- Height of the bottom terminal: enough rows to show the splash (which
-    -- renders at the code column's width, so account for wrapping) plus the
-    -- resting prompt line.
-    local term_w = math.max(1, left_w - tree_w - 1)
-    local rows = 0
-    for _, line in ipairs(vim.split(res.stdout or '', '\n', { trimempty = false })) do
-      local clean = line:gsub('\27%[[0-9;]*m', '')
-      if clean ~= '' then
-        rows = rows + math.max(1, math.ceil(vim.fn.strdisplaywidth(clean) / term_w))
-      end
-    end
-    local bottom_height = math.max(3, math.min(vim.o.lines - 6, rows + 2))
+    -- Panels that don't fit start COLLAPSED (their handles expand them on demand)
+    -- rather than squeezing the code view:
+    --  * tree column: collapsed when granting its fixed width would squish the
+    --    code column below MIN_CODE_WIDTH -- the code view takes the full left area.
+    --  * bottom terminal: collapsed when the code column comes out narrower than
+    --    the splash's natural width, so fastfetch would wrap.
+    local collapse_tree = (left_w - tree_w - 1) < M.MIN_CODE_WIDTH
+    local term_w = math.max(1, collapse_tree and left_w or (left_w - tree_w - 1))
+    local collapse_bottom = term_w < maxw
+
+    -- Height of the bottom terminal: the splash's natural line count plus the
+    -- resting prompt line. No wrap accounting: when the code column is too
+    -- narrow for the splash the pane starts collapsed instead (above), and if
+    -- it's expanded anyway the natural height beats a near-full-screen pane
+    -- sized to the wrapped line count.
+    local bottom_height = math.max(3, math.min(vim.o.lines - 6, count + 2))
 
     -- Remember the startup sizes + windows so :LayoutReset can restore them, then
     -- apply them.
@@ -260,13 +272,24 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
       claude = claude,
       bottom = bottom,
       treecol = treecol,
-      left_w = left_w,
       bottom_height = bottom_height,
     }
     apply_sizes()
 
-    -- The code column is now wide enough: render the splash into the bottom
-    -- terminal (no wrap as long as its width >= maxw).
+    -- Start the panels that didn't fit collapsed. Done AFTER apply_sizes so the
+    -- code view absorbs their space at the final pane sizes, and with explicit
+    -- saved sizes so expanding from the handle restores the startup defaults.
+    local sidebar = require('baseline.sidebar')
+    if collapse_tree then
+      sidebar.collapse('tree', tree_w)
+    end
+    if collapse_bottom then
+      sidebar.collapse('bottom', bottom_height)
+    end
+
+    -- Render the splash into the bottom terminal (no wrap as long as the code
+    -- column's width >= maxw). Sent even when the pane starts collapsed, so the
+    -- splash is sitting there when the handle expands it.
     if bottom_job then
       pcall(vim.api.nvim_chan_send, bottom_job, 'command clear; fastfetch\n')
     end

@@ -274,11 +274,12 @@ local function paint_buttons()
     panels.tree.rect = nil
   end
 
-  local brow = vim.o.lines - 1 - (vim.o.laststatus == 3 and 1 or 0) -- screen's last content row
+  local brow = vim.o.lines - 1 -- the statusline row (the screen's very bottom)
   local b = bottom_pane()
   if b then
-    -- Horizontal handle at the bottom-middle, on the screen's last content row (the
-    -- terminal is the bottom pane, so that's its bottom edge).
+    -- Horizontal handle at the bottom-middle, on the statusline row -- the same
+    -- row the expand handle uses once the terminal is collapsed, so toggling
+    -- never moves the button.
     local col = math.max(0, b.left + math.floor(b.width / 2) - 1)
     place_button(panels.bottom, brow, col, 'h', panels.bottom.collapsed and M.config.bottom_open or M.config.bottom_close)
   elseif panels.bottom.collapsed then
@@ -289,7 +290,7 @@ local function paint_buttons()
     if cw then
       local pos = api.nvim_win_get_position(cw)
       local col = math.max(0, pos[2] + math.floor(api.nvim_win_get_width(cw) / 2) - 1)
-      place_button(panels.bottom, vim.o.lines - 1, col, 'h', M.config.bottom_open)
+      place_button(panels.bottom, brow, col, 'h', M.config.bottom_open)
     else
       close_button(panels.bottom)
       panels.bottom.rect = nil
@@ -501,6 +502,49 @@ local function toggle_bottom()
       frameclock.request('sidebar')
     end)
   end
+end
+
+-- Instant, animation-free collapse. baseline.layout calls this at startup when a
+-- panel doesn't fit the screen (the splash would wrap, or the tree would squish
+-- the code view), so the panel starts collapsed instead of squeezed. Same end
+-- state as the toggles' collapse branches -- windows closed, handle showing the
+-- expand arrow -- just without the eased sweep. `saved_size` seeds what expanding
+-- from the handle restores (the tree width / terminal height in cells).
+function M.collapse(which, saved_size)
+  local p = panels[which]
+  if not p or p.collapsed or p.anim.active then
+    return
+  end
+  local layout = require('baseline.layout')
+  if which == 'tree' then
+    local c = column()
+    if not c then
+      return
+    end
+    p.saved = saved_size or c.width
+    focus_away(c.wins)
+    local portrait = require('baseline.portrait')
+    portrait.set_hidden(true) -- drop the head before its window goes
+    local sq, tr = portrait.square_win(), portrait.tree_win()
+    if sq then pcall(api.nvim_win_close, sq, true) end
+    if tr then pcall(api.nvim_win_close, tr, true) end
+    p.collapsed = true
+    layout.set_tree_collapsed(true)
+  else
+    local b = bottom_pane()
+    if not b then
+      return
+    end
+    p.saved = saved_size or api.nvim_win_get_height(b.win)
+    p.buf = api.nvim_win_get_buf(b.win) -- kept alive so expand can re-show it
+    focus_away({ b.win })
+    terminal_tabs(b.win, true)
+    pcall(api.nvim_win_close, b.win, false) -- window gone; buffer/job stay
+    p.collapsed = true
+    layout.set_bottom_collapsed(true)
+  end
+  sync_winmin()
+  frameclock.request('sidebar')
 end
 
 -- Hit test a click (getmousepos result) against both handles. On a hit, schedule

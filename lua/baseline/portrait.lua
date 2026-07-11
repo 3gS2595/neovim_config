@@ -721,7 +721,13 @@ function M.set_hidden(hidden)
   end
   for _, pane in ipairs(state.panes) do
     if state.hidden then
-      M.kitty_remove(M.config.image_id, pane.placement_id)
+      -- The head is placed as occlusion SLICES (placement_id * SLICE_STRIDE + k,
+      -- see kitty_show), not under the bare placement id -- delete each slice, or
+      -- the terminal keeps compositing the head over the collapsed column.
+      for k = 1, pane.slices or 0 do
+        M.kitty_remove(M.config.image_id, pane.placement_id * SLICE_STRIDE + k)
+      end
+      pane.slices = 0
     elseif pane.pose then
       M.render_pose(pane, pane.pose[1], pane.pose[2])
     end
@@ -743,6 +749,10 @@ function M.reveal_now()
   state.reveal = true
   if not (state.ready and state.transmitted) then
     return -- sheet never landed (no kitty / still in flight) -- nothing to paint yet
+  end
+  if state.hidden then
+    return -- tree column collapsed (its windows are CLOSED): nothing to paint on.
+    -- The gate is open, so expanding the column paints as usual.
   end
   for _, pane in ipairs(state.panes) do
     if pane.pose then
