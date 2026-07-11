@@ -103,15 +103,16 @@ function M.render()
   local live = ' live: ' .. (live_on and 'on' or 'off') .. ' '
   local live_hl = live_on and 'StatuslineLiveOn' or 'StatuslineLiveOff'
   local avail = math.max(0, vim.o.columns - vim.fn.strdisplaywidth(label) - vim.fn.strdisplaywidth(live))
-  -- Tile '♡ ' but ALWAYS end on a heart in the very last column: the right
+  -- Tile '♡──' (2 dashes per gap: terminal cells are ~2x taller than wide, so
+  -- a single dash reads shorter than the single-row '│' banners.lua uses
+  -- vertically) but ALWAYS end on a heart in the very last column: the right
   -- edge frame column (baseline.banners) runs down to the row above this one,
-  -- and the bottom-right corner heart is what closes the frame. ('♡ ' alone
-  -- leaves the last column blank whenever avail comes out even.)
+  -- and the bottom-right corner heart is what closes the frame.
   local hearts = ''
   if avail > 0 then
-    local pairs_ = math.floor((avail - 1) / 2)
-    local slack = avail - 1 - pairs_ * 2 -- 0 or 1 leftover column before the corner
-    hearts = string.rep('♡ ', pairs_) .. string.rep(' ', slack) .. '♡'
+    local groups = math.floor((avail - 1) / 3)
+    local slack = avail - 1 - groups * 3 -- 0-2 leftover dash columns before the corner
+    hearts = string.rep('♡──', groups) .. string.rep('─', slack) .. '♡'
   end
   return '%#' .. info[2] .. '#' .. label .. '%#' .. live_hl .. '#' .. live .. '%#StatuslineHeart#' .. hearts
 end

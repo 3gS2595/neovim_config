@@ -37,7 +37,9 @@ M.config = {
   grab = '#ffd24a', -- tab currently being drag-reordered ('lifted') -- eases
   -- from `grab_peak` down to this on each slot hop, so switches feel smoothed.
   grab_peak = '#ffffff',
-  fill = '♡ ', -- repeated to fill row 2 beside the tabs
+  fill = '♡──', -- repeated to fill row 2 beside the tabs (2 dashes per gap:
+  -- terminal cells are ~2x taller than wide, so a single dash reads shorter
+  -- than the single-row '│' used in banners.lua's vertical separators)
   -- Inset the tabs by this many display columns, so the separator pattern shows
   -- to their LEFT too (a small gap from the pane edge before the first tab),
   -- matching the trailing fill. 0 = tabs flush against the left edge.

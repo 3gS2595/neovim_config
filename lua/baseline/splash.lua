@@ -20,7 +20,7 @@ local api = vim.api
 local M = {}
 
 M.config = {
-  title_fg = '#ffb6c1', -- light pink (CSS "lightpink") -- the ASCII art
+  title_fg = '#ff5f87', -- light pink (CSS "lightpink") -- the ASCII art
   fill_fg = '#ff8fcf', -- loading bar: completed portion
   empty_fg = '#5c3a4a', -- loading bar: remaining portion
   status_fg = '#ffc8dd', -- percentage + "what it's loading" line
