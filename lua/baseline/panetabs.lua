@@ -25,7 +25,7 @@
 --
 -- Panes are tagged with a window-local role by baseline.layout:
 --   'files' -> listed file buffers   (code pane)
---   'terms' -> terminal buffers       (bottom-left terminal pane)
+--   'terms' -> terminal buffers       (the code column's bottom terminal pane)
 -- Untagged panes fall back to the heart banner in the winbar.
 
 local M = {}
@@ -34,6 +34,9 @@ M.config = {
   fg = '#ff5f87', -- inactive tab + pattern fill colour
   active = '#ff6600', -- active tab
   close = '#ff5555', -- × button
+  grab = '#ffd24a', -- tab currently being drag-reordered ('lifted') -- eases
+  -- from `grab_peak` down to this on each slot hop, so switches feel smoothed.
+  grab_peak = '#ffffff',
   fill = '♡ ', -- repeated to fill row 2 beside the tabs
   -- Inset the tabs by this many display columns, so the separator pattern shows
   -- to their LEFT too (a small gap from the pane edge before the first tab),
@@ -100,7 +103,12 @@ end
 -- roles are normally auto-derived from the buffer (see role_of), so tabs appear
 -- on every pane without tagging; this just overrides that.
 function M.set_role(win, role)
-  pcall(vim.api.nvim_win_set_var, win, 'pane_tabs', role)
+  if role == nil then
+    -- Drop the override so the role auto-derives from the buffer again.
+    pcall(vim.api.nvim_win_del_var, win, 'pane_tabs')
+  else
+    pcall(vim.api.nvim_win_set_var, win, 'pane_tabs', role)
+  end
 end
 
 -- A pane's role is derived from the buffer it currently shows, so tabs appear
@@ -142,9 +150,16 @@ local function excluded(buf)
   return ok and v == true
 end
 
+-- Explicit per-role tab order (role -> {bufnr, ...}), so tabs can be dragged
+-- into an arbitrary order. Without it, order would be implicit buffer-number
+-- (creation) order -- fine until you want to reorder. buffers_for reconciles it
+-- against the live buffer set on every call: known buffers keep their slot,
+-- newly opened ones append, closed ones drop out. M._drag_reorder rewrites it.
+local order = {}
+
 local function buffers_for(role)
   local want = role == 'terms' and 'terminal' or ''
-  local out = {}
+  local set, raw = {}, {}
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if
       vim.api.nvim_buf_is_loaded(b)
@@ -152,9 +167,22 @@ local function buffers_for(role)
       and vim.bo[b].buftype == want
       and not excluded(b)
     then
-      out[#out + 1] = b
+      set[b] = true
+      raw[#raw + 1] = b -- buffer-number order: the slot for not-yet-ordered tabs
     end
   end
+  local out, seen = {}, {}
+  for _, b in ipairs(order[role] or {}) do
+    if set[b] and not seen[b] then
+      out[#out + 1], seen[b] = b, true
+    end
+  end
+  for _, b in ipairs(raw) do -- append tabs opened since the last reconcile
+    if not seen[b] then
+      out[#out + 1], seen[b] = b, true
+    end
+  end
+  order[role] = out
   return out
 end
 
@@ -215,6 +243,21 @@ local MIN_LABEL = 6
 local function ind_text(n, dir)
   return dir < 0 and (' ‹' .. n .. ' ') or (' ' .. n .. '› ')
 end
+
+-- Drag-reorder animation state (set by the router, read by build/the frameclock
+-- pulse painter). `grabbed` is the buffer being carried -- it renders in the
+-- 'lifted' PaneTabGrab colour instead of the usual active/inactive one, so you
+-- can see which tab is switching slots. `grab_pulse` is when it last hopped to a
+-- new slot; the painter eases PaneTabGrab's colour from grab_peak back to grab
+-- over GRAB_PULSE_MS so each hop reads as a soft settle rather than a hard flip.
+-- `grab_fg` is the eased colour of the current frame; it's folded into the tops
+-- overlay's repaint signature so row 1 (the float) redraws in lockstep with row
+-- 2 (the winbar) as the colour changes, instead of the sig-gated float freezing
+-- on a colour-only change while the winbar animates.
+local grabbed = nil
+local grab_pulse = 0
+local grab_fg = nil
+local GRAB_PULSE_MS = 140
 
 local function build(win, role, width)
   local cur = vim.api.nvim_win_get_buf(win)
@@ -319,7 +362,7 @@ local function build(win, role, width)
 
   for i = first, last do
     local b = bufs[i]
-    local g = b == cur and 'PaneTabTop' or 'PaneTabTopNC'
+    local g = b == grabbed and 'PaneTabGrab' or (b == cur and 'PaneTabTop' or 'PaneTabTopNC')
     local name = ' ' .. fit_label(labels[i], cap) .. ' '
     local body = name .. CLOSE .. ' ' -- ' name × '
     local bw = dw(body)
@@ -526,6 +569,44 @@ function M.new_tab()
   end
 end
 
+-- Drag-to-reorder -------------------------------------------------------------
+
+-- Move the dragged buffer to sit relative to whatever tab the mouse column
+-- `col` is over, within `win`'s role. Idempotent in the mouse position: it
+-- rebuilds the order by removing the dragged buffer and re-inserting it next to
+-- the TARGET buffer (before/after by the target's midpoint), never by swapping
+-- neighbours. So repeated drag events at one spot -- or events read against a
+-- not-yet-repainted click strip -- all settle on the same order instead of
+-- jittering back and forth. Returns true when the order actually changed.
+function M._drag_reorder(win, role, buf, col)
+  buffers_for(role) -- reconcile order[role] with the live buffer set first
+  local target, mid
+  for _, c in ipairs(ov.clicks[win] or {}) do
+    if c.buf and col >= c.d0 and col < c.d1 then
+      target, mid = c.buf, (c.d0 + c.d1) / 2
+      break
+    end
+  end
+  if not target or target == buf then
+    return false
+  end
+  local without, ti = {}, nil
+  for _, b in ipairs(order[role] or {}) do
+    if b ~= buf then
+      without[#without + 1] = b
+      if b == target then
+        ti = #without
+      end
+    end
+  end
+  if not ti then
+    return false
+  end
+  table.insert(without, col >= mid and ti + 1 or ti, buf)
+  order[role] = without
+  return true
+end
+
 -- Click routing ---------------------------------------------------------------
 
 -- Left-click router for the tab title row (wired as ONE global mapping in
@@ -610,12 +691,30 @@ local function update_tops(cwin, role)
     destroy_tops(cwin)
     return
   end
-  -- The overlay is only repainted when this signature changes. Include the
-  -- pane's current buffer: switching the active tab moves the active-tab
-  -- highlight even though the outline text is unchanged, so the text alone
-  -- would skip the repaint and leave the tops' active colour stale. (Row 2's
-  -- winbar carries inline highlights, so Neovim repaints it every redraw.)
-  local sig = table.concat({ row, col, width, vim.api.nvim_win_get_buf(cwin), tops.text }, '|')
+  -- The overlay is only repainted when this signature changes. Fold in the
+  -- highlight ranges, not just the outline text: reordering same-width tabs
+  -- leaves the text (identical ╭──╮ cells) unchanged while moving the active
+  -- colour to a different column, so text alone would skip the repaint and
+  -- strand the active outline on the old tab. hl encodes each cell's group and
+  -- position, so any active-tab move -- reorder OR plain tab switch -- shifts
+  -- it. (Row 2's winbar carries inline highlights, so Neovim repaints it every
+  -- redraw.) And when this pane shows the grabbed tab, fold in its live eased
+  -- colour so a colour-only pulse frame still repaints the float in step with
+  -- the winbar -- otherwise the group-name-based hlsig alone would be unchanged
+  -- and row 1 would freeze while row 2 keeps animating.
+  local hlsig, grabsig = {}, ''
+  for _, x in ipairs(tops.hl) do
+    hlsig[#hlsig + 1] = x[1] .. x[3]
+  end
+  if grabbed then
+    for _, c in ipairs(clicks) do
+      if c.buf == grabbed then
+        grabsig = grab_fg or ''
+        break
+      end
+    end
+  end
+  local sig = table.concat({ row, col, width, tops.text, table.concat(hlsig, ','), grabsig }, '|')
   local h = ov.tops[cwin]
   if h and vim.api.nvim_win_is_valid(h.win) then
     if h.sig ~= sig then
@@ -684,12 +783,63 @@ local function schedule()
   frameclock.request('panetabs')
 end
 
+-- Repaint BOTH tab rows in one operation so they never diverge: row 1 (the
+-- float outlines) via redraw(), row 2 (the winbar bodies) via redrawstatus!.
+-- Both resolve the same highlight groups, so painting them together keeps the
+-- colour identical. Used by the grab-pulse frames and on drop. Must run outside
+-- <expr>/textlock (redraw() opens/configures floats) -- callers vim.schedule it.
+local function repaint_all()
+  ov.in_redraw = true
+  pcall(redraw)
+  ov.in_redraw = false
+  vim.cmd('redrawstatus!')
+end
+
+-- Grab-pulse easing ----------------------------------------------------------
+
+local function hex_rgb(h)
+  return tonumber(h:sub(2, 3), 16), tonumber(h:sub(4, 5), 16), tonumber(h:sub(6, 7), 16)
+end
+
+-- `a` and `b` are '#rrggbb'; blend towards `b` by `t` in [0,1].
+local function mix(a, b, t)
+  local ar, ag, ab = hex_rgb(a)
+  local br, bg, bb = hex_rgb(b)
+  return string.format(
+    '#%02x%02x%02x',
+    math.floor(ar + (br - ar) * t + 0.5),
+    math.floor(ag + (bg - ag) * t + 0.5),
+    math.floor(ab + (bb - ab) * t + 0.5)
+  )
+end
+
+-- One frame of the grabbed tab's colour ease: interpolate PaneTabGrab from
+-- grab_peak (at the moment of a hop) down to grab, easing out, then repaint
+-- BOTH rows together (repaint_all) so the outline and the body always show the
+-- same colour. grab_fg is published first so the tops overlay's signature picks
+-- up this frame's colour and actually repaints. Re-arms itself until it
+-- settles; a fresh hop restarts it by bumping grab_pulse.
+local function grab_tick()
+  if not grabbed then
+    return
+  end
+  local t = math.min(1, (vim.uv.now() - grab_pulse) / GRAB_PULSE_MS)
+  local eased = 1 - (1 - t) * (1 - t) -- easeOut
+  grab_fg = mix(M.config.grab_peak, M.config.grab, eased)
+  vim.api.nvim_set_hl(0, 'PaneTabGrab', { fg = grab_fg, bg = 'NONE', bold = true })
+  repaint_all()
+  if t < 1 then
+    frameclock.request('panetabs_grab') -- keep animating until it settles
+  end
+end
+
 -- Setup ---------------------------------------------------------------------
 
 local function apply_hl()
   local c = M.config
   vim.api.nvim_set_hl(0, 'PaneTabTop', { fg = c.active, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabTopNC', { fg = c.fg, bg = 'NONE' })
+  vim.api.nvim_set_hl(0, 'PaneTabGrab', { fg = c.grab, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabClose', { fg = c.close, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabFill', { fg = c.fg, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabMore', { fg = c.active, bg = 'NONE', bold = true })
@@ -704,6 +854,11 @@ function M.setup()
     ov.in_redraw = true
     pcall(redraw)
     ov.in_redraw = false
+  end)
+  -- The grabbed-tab colour ease rides the same clock, so its frames coalesce
+  -- with the tab-tops repaints instead of running on a separate timer phase.
+  frameclock.register('panetabs_grab', function()
+    pcall(grab_tick)
   end)
 
   -- Every pane needs a free (non-content) row directly ABOVE it for the tab
@@ -801,16 +956,27 @@ function M.setup()
   -- with. A press that fell through clears the flag, so dragging in pane
   -- content still selects text normally.
   --
-  -- A press consumed on a tab TITLE row additionally arms `drag`: dragging
-  -- that row moves the pane's top boundary, matching the native separator
-  -- drag you already get on the tab-tops row directly above it. {win, row} =
-  -- the grabbed pane plus the last mouse screen row handled, so a wiggle
-  -- within one cell schedules nothing.
+  -- A press consumed on a tab TITLE row additionally arms `drag`, one of two
+  -- kinds by where on the row it landed:
+  --  * kind='reorder' -- pressed a tab body: dragging slides that tab among its
+  --    siblings (Chrome-style), rewriting the pane's tab order in M._drag_reorder.
+  --  * kind='resize'  -- pressed the empty fill / overflow indicators: dragging
+  --    moves the pane's top boundary, matching the native separator drag you
+  --    already get on the tab-tops row directly above it. {win, row} = the
+  --    grabbed pane plus the last mouse screen row handled, so a wiggle within
+  --    one cell schedules nothing.
   local swallowed = false
   local drag = nil
   local function route(key)
     local mp = vim.fn.getmousepos()
     drag = nil
+    -- The tree-column collapse handle sits on the tree|code separator; it hit-
+    -- tests by screen coordinate (not winid), so check it before the winid-based
+    -- regions below. On a hit it schedules the toggle and we swallow the click.
+    if require('baseline.sidebar').click(mp) then
+      swallowed = true
+      return ''
+    end
     if
       mp.winid ~= 0
       and vim.api.nvim_win_is_valid(mp.winid)
@@ -826,7 +992,31 @@ function M.setup()
     end
     if M._click() then
       swallowed = true
-      drag = { win = mp.winid, row = mp.screenrow }
+      -- Arm the gesture. A press on a tab BODY grabs that tab for a drag-
+      -- reorder; a press on the empty fill (or the ‹N›/N› overflow indicators)
+      -- grabs the pane's top boundary for a resize, exactly as before.
+      local role = role_of(mp.winid)
+      local grab
+      if role and mp.winrow == 1 and mp.line == 0 then
+        local col = mp.wincol - 1
+        for _, c in ipairs(ov.clicks[mp.winid] or {}) do
+          if c.buf and col >= c.d0 and col < c.d1 then
+            grab = c.buf
+            break
+          end
+        end
+      end
+      if grab then
+        drag = { kind = 'reorder', win = mp.winid, role = role, buf = grab }
+        -- Light it up as 'grabbed' straight away, pulsing in from grab_peak. The
+        -- pulse painter recolours and repaints both rows together each frame.
+        grabbed, grab_pulse = grab, vim.uv.now()
+        vim.schedule(function()
+          frameclock.request('panetabs_grab')
+        end)
+      else
+        drag = { kind = 'resize', win = mp.winid, row = mp.screenrow }
+      end
       return ''
     end
     swallowed = false
@@ -854,7 +1044,30 @@ function M.setup()
       return '<LeftDrag>'
     end
     local mp = vim.fn.getmousepos()
-    if drag and mp.screenrow ~= drag.row then
+    if drag and drag.kind == 'reorder' then
+      -- Track by ABSOLUTE screen column, not the window under the mouse: once a
+      -- tab is grabbed, only horizontal position matters, so you can slide it
+      -- while the pointer wanders off the tab row (into the pane body, above it,
+      -- anywhere) -- exactly like dragging a browser tab. screencol is 1-based
+      -- absolute; the pane's display column 0 sits at its window's left edge.
+      if vim.api.nvim_win_is_valid(drag.win) then
+        local wcol = vim.api.nvim_win_get_position(drag.win)[2]
+        local width = vim.api.nvim_win_get_width(drag.win)
+        local col = mp.screencol - 1 - wcol
+        if col >= 0 and col < width then
+          local dwin, drole, dbuf = drag.win, drag.role, drag.buf
+          -- Deferred: rewriting order + redrawing is blocked under <expr> textlock.
+          vim.schedule(function()
+            if vim.api.nvim_win_is_valid(dwin) and M._drag_reorder(dwin, drole, dbuf, col) then
+              -- Restart the ease from the peak; the pulse painter repaints both
+              -- rows (new order AND settling colour) in lockstep from here.
+              grab_pulse = vim.uv.now()
+              frameclock.request('panetabs_grab')
+            end
+          end)
+        end
+      end
+    elseif drag and mp.screenrow ~= drag.row then
       drag.row = mp.screenrow
       local win, row = drag.win, mp.screenrow
       -- Deferred: moving window boundaries is blocked inside an <expr> mapping.
@@ -877,9 +1090,15 @@ function M.setup()
       end)
     end
     return ''
-  end, { expr = true, desc = 'Swallow drags of consumed clicks; tab-row drags resize' })
+  end, { expr = true, desc = 'Swallow drags: tab body reorders, empty row resizes' })
   vim.keymap.set({ 'n', 'i', 'v', 't' }, '<LeftRelease>', function()
     drag = nil
+    if grabbed then
+      -- Drop the tab: it reverts to the normal active/inactive colour. Repaint
+      -- both rows together so neither lags the other on the way back.
+      grabbed, grab_fg = nil, nil
+      vim.schedule(repaint_all)
+    end
     if swallowed then
       swallowed = false
       return ''

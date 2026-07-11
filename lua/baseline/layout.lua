@@ -1,16 +1,17 @@
--- Default startup layout: a left area (code + tree over a shared terminal) and a
--- full-height Claude column on the right.
+-- Default startup layout: a full-height tree column on the left, a code column
+-- (code view over its terminal) in the middle, and a full-height Claude column
+-- on the right.
 --
 --   +-----------+-----------+-----------+
---   |           | +portrait |           |
---   | code view | (top)     |           |
---   |  (top)    | file tree |  claude   |
---   |           |           | (right,   |
---   |           |           |  full     |
---   +-----------+-----------+  height)  |
---   |   terminal (spans     |           |
---   |   under code + tree)  |           |
---   +-----------------------+-----------+
+--   | +portrait |           |           |
+--   | (top)     | code view |           |
+--   | file tree |  (top)    |  claude   |
+--   | (full     |           | (right,   |
+--   |  height)  +-----------+  full     |
+--   |           | terminal  |  height)  |
+--   |           | (under    |           |
+--   |           |  code)    |           |
+--   +-----------+-----------+-----------+
 --
 -- Built on VimEnter, but only for a bare `nvim` (no file arguments) so it does
 -- not hijack `nvim <file>`, git commit editors, pagers, etc. When files are
@@ -39,6 +40,41 @@ local layout_state = nil
 -- a small screen) is never mistaken for a manual drag.
 local suppress_until = 0
 
+-- True while baseline.sidebar has the tree column collapsed to its sliver. While
+-- set, layout must not restore the tree width on an OS-window resize (apply_sizes)
+-- nor persist the sliver as the remembered width (snapshot_sizes) -- sidebar owns
+-- the width and keeps the real expanded value to animate back to.
+local tree_collapsed = false
+
+-- Called by baseline.sidebar when it collapses/expands the tree column.
+function M.set_tree_collapsed(v)
+  tree_collapsed = v and true or false
+end
+
+-- Same, for the bottom terminal pane (height collapse).
+local bottom_collapsed = false
+function M.set_bottom_collapsed(v)
+  bottom_collapsed = v and true or false
+end
+
+-- baseline.sidebar re-creates the tree column window when it expands from a full
+-- collapse, so the old handle is stale -- point layout_state at the new one so
+-- OS-resize width restore keeps working.
+function M.set_treecol(win)
+  if layout_state and win and vim.api.nvim_win_is_valid(win) then
+    layout_state.treecol = win
+  end
+end
+
+-- Same for the bottom terminal, which baseline.sidebar closes on collapse and
+-- re-splits on expand (its window handle changes). Keeps splash_win()/apply_sizes
+-- pointing at the live pane.
+function M.set_bottom(win)
+  if layout_state and win and vim.api.nvim_win_is_valid(win) then
+    layout_state.bottom = win
+  end
+end
+
 -- Pin the tree column to the fixed default width, bounded only by the terminal's
 -- OWN total width (never by the fastfetch-measured left_w) -- that's the whole
 -- point of a fixed width: it must not shrink just because the splash logo happens
@@ -64,10 +100,10 @@ local function snapshot_sizes()
   if vim.api.nvim_win_is_valid(s.claude) then
     s.claude_frac = vim.api.nvim_win_get_width(s.claude) / vim.o.columns
   end
-  if s.treecol and vim.api.nvim_win_is_valid(s.treecol) then
+  if s.treecol and vim.api.nvim_win_is_valid(s.treecol) and not tree_collapsed then
     s.tree_w = vim.api.nvim_win_get_width(s.treecol)
   end
-  if vim.api.nvim_win_is_valid(s.bottom) then
+  if vim.api.nvim_win_is_valid(s.bottom) and not bottom_collapsed then
     s.bottom_h = vim.api.nvim_win_get_height(s.bottom)
   end
   s.snap_cols, s.snap_lines = vim.o.columns, vim.o.lines
@@ -96,8 +132,12 @@ local function apply_sizes()
     end
     pcall(vim.api.nvim_win_set_width, s.claude, math.max(1, w))
   end
-  apply_tree_width(s.treecol, s.tree_w)
-  if vim.api.nvim_win_is_valid(s.bottom) then
+  -- While the tree column is collapsed, baseline.sidebar holds it at its sliver
+  -- width; leave it alone so an OS-window resize doesn't pop it back open.
+  if not tree_collapsed then
+    apply_tree_width(s.treecol, s.tree_w)
+  end
+  if vim.api.nvim_win_is_valid(s.bottom) and not bottom_collapsed then
     -- The height (startup fit, or your dragged bottom_h) was chosen at SOME
     -- screen size; re-clamp against the current vim.o.lines so a shrunken OS
     -- window doesn't get a bottom pane that squeezes the top row to its minimums.
@@ -167,14 +207,15 @@ end
 
 local FLOWERFETCH = vim.fn.expand('$HOME/.config/fastfetch/flowerfetch.sh')
 
--- Auto-size the left area to the MINIMUM width that fits the fastfetch splash
--- without wrapping, render the splash into the bottom terminal at that width, then
--- shrink the pane to the splash height + the resting prompt line. We render
--- flowerfetch once off-screen (COLUMNS huge, so it can't self-wrap) to learn its
--- natural width (widest line) and line count; set the left area to that width
--- (Claude absorbs the rest); and only THEN send the splash to the bottom terminal,
--- so it renders at the final width and never wraps. Deterministic and async, so
--- startup isn't blocked while fastfetch renders.
+-- Auto-size the code column to the MINIMUM width that fits the fastfetch splash
+-- without wrapping (the bottom terminal sits under the code view, so that's the
+-- width it renders at), then shrink the pane to the splash height + the resting
+-- prompt line. We render flowerfetch once off-screen (COLUMNS huge, so it can't
+-- self-wrap) to learn its natural width (widest line) and line count; set the
+-- left area to that width plus the tree column (Claude absorbs the rest); and
+-- only THEN send the splash to the bottom terminal, so it renders at the final
+-- width and never wraps. Deterministic and async, so startup isn't blocked while
+-- fastfetch renders.
 local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
   vim.system({ 'bash', FLOWERFETCH }, { env = { COLUMNS = '1000' }, text = true }, vim.schedule_wrap(function(res)
     local maxw, count = 0, 0
@@ -189,19 +230,26 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
     end
     if count == 0 then return end
 
-    -- Width: left area = fastfetch's natural width; Claude takes the rest. Cap so
-    -- Claude keeps a usable minimum on a narrow screen (-1 for the column divider).
-    -- The tree column inside the left area is the fixed M.TREE_WIDTH (no
+    -- Width: the splash renders in the bottom terminal, which sits under the code
+    -- view only -- so the CODE column must be fastfetch's natural width, and the
+    -- left area is that plus the full-height tree column and its divider. Claude
+    -- takes the rest; cap so it keeps a usable minimum on a narrow screen (-1 for
+    -- the column divider). The tree column is the fixed M.TREE_WIDTH (no
     -- content-based sizing), so it keeps its width and never resizes itself.
-    local left_w = math.max(20, math.min(maxw, vim.o.columns - 20))
+    local tree_w = (treecol and vim.api.nvim_win_is_valid(treecol))
+        and vim.api.nvim_win_get_width(treecol)
+      or M.TREE_WIDTH
+    local left_w = math.max(20, math.min(maxw + tree_w + 1, vim.o.columns - 20))
 
-    -- Height of the bottom terminal: enough rows to show the splash (which is
-    -- `left_w` wide, so account for wrapping) plus the resting prompt line.
+    -- Height of the bottom terminal: enough rows to show the splash (which
+    -- renders at the code column's width, so account for wrapping) plus the
+    -- resting prompt line.
+    local term_w = math.max(1, left_w - tree_w - 1)
     local rows = 0
     for _, line in ipairs(vim.split(res.stdout or '', '\n', { trimempty = false })) do
       local clean = line:gsub('\27%[[0-9;]*m', '')
       if clean ~= '' then
-        rows = rows + math.max(1, math.ceil(vim.fn.strdisplaywidth(clean) / left_w))
+        rows = rows + math.max(1, math.ceil(vim.fn.strdisplaywidth(clean) / term_w))
       end
     end
     local bottom_height = math.max(3, math.min(vim.o.lines - 6, rows + 2))
@@ -217,8 +265,8 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
     }
     apply_sizes()
 
-    -- The left area is now `left_w` wide: render the splash into the bottom terminal
-    -- (no wrap as long as left_w >= maxw).
+    -- The code column is now wide enough: render the splash into the bottom
+    -- terminal (no wrap as long as its width >= maxw).
     if bottom_job then
       pcall(vim.api.nvim_chan_send, bottom_job, 'command clear; fastfetch\n')
     end
@@ -273,28 +321,31 @@ local function build()
   open_terminal('claude --dangerously-skip-permissions')
   splash.complete('claude')
 
-  -- Left area, bottom: a terminal showing just the fastfetch splash, then the
-  -- resting prompt. Split off the code window BEFORE the code|tree split so it
-  -- spans the full width below both of them. We open it WITHOUT a command and let
-  -- fit_layout_to_fastfetch render the splash later — only after the left area has
-  -- been sized to fastfetch's natural width, so it renders without wrapping. (The
-  -- `command clear` it sends wipes the auto splash+ls the interactive shell prints
-  -- on startup; `fastfetch` reprints only the splash.)
-  vim.api.nvim_set_current_win(code)
-  vim.cmd('split')
-  local bottom = vim.api.nvim_get_current_win()
-  open_terminal()
-  local bottom_job = vim.b.terminal_job_id
-
-  -- Top row of the left area: portrait + file tree + portrait (left) | code view (right).
-  -- vsplit (splitright) opens the new window to the right and focuses it; that new
-  -- window becomes the code view, and the original window becomes the tree column.
+  -- Tree column | code view split FIRST, so the tree column owns the full height
+  -- of the left area (the terminal splits off the code view afterwards and sits
+  -- under the code only). vsplit (splitright) opens the new window to the right
+  -- and focuses it; that new window becomes the code view, and the original
+  -- window becomes the tree column.
   vim.api.nvim_set_current_win(code)
   vim.cmd('vsplit')
   local newcode = vim.api.nvim_get_current_win()
   local treecol = code -- original (left) window -> tree column
   require('baseline.portrait').setup_center(treecol)
   code = newcode -- the right window is now the code view (follow + focus track it)
+
+  -- Code column, bottom: a terminal showing just the fastfetch splash, then the
+  -- resting prompt. Split off the code view AFTER the tree|code split so it sits
+  -- under the code only and the tree column keeps its full height. We open it
+  -- WITHOUT a command and let fit_layout_to_fastfetch render the splash later —
+  -- only after the code column has been sized to fastfetch's natural width, so it
+  -- renders without wrapping. (The `command clear` it sends wipes the auto
+  -- splash+ls the interactive shell prints on startup; `fastfetch` reprints only
+  -- the splash.)
+  vim.api.nvim_set_current_win(code)
+  vim.cmd('split')
+  local bottom = vim.api.nvim_get_current_win()
+  open_terminal()
+  local bottom_job = vim.b.terminal_job_id
 
   -- If the repo has a notes.md at its base, open it in the code view in place of
   -- the bare [No Name] buffer, so you land on your notes ready to edit.

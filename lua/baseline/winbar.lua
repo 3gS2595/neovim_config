@@ -95,6 +95,12 @@ local function desired(win)
   if ok and is_edge then
     return nil
   end
+  -- baseline.sidebar sets this while a pane is collapsed so its tab row (winbar)
+  -- animates away with the pane instead of lingering as a 1-row strip.
+  local okc, collapsed = pcall(vim.api.nvim_win_get_var, win, 'sidebar_no_winbar')
+  if okc and collapsed then
+    return ''
+  end
   local ft = vim.bo[vim.api.nvim_win_get_buf(win)].filetype
   if ft == 'NvimTree' or ft == 'portrait' then
     return ''
