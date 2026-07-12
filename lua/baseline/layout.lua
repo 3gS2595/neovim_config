@@ -25,7 +25,7 @@ local splash = require('baseline.splash')
 -- (see plugins/editor.lua) and we no longer size the column to its content, so the
 -- tree keeps this width and never resizes itself. editor.lua reads M.TREE_WIDTH so
 -- there's a single source of truth.
-M.TREE_WIDTH = 28
+M.TREE_WIDTH = 22
 
 -- Fixed default width for the Claude column. Optimal reading line length is
 -- 50-75 characters (~66 ideal); 80 terminal columns leaves Claude Code its few
@@ -288,10 +288,13 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
     end
 
     -- Render the splash into the bottom terminal (no wrap as long as the code
-    -- column's width >= maxw). Sent even when the pane starts collapsed, so the
-    -- splash is sitting there when the handle expands it.
+    -- column's width >= maxw). When the pane starts collapsed the code column is
+    -- narrower than the splash's natural width -- and expanding the handle only
+    -- restores the pane's HEIGHT, never that width -- so fastfetch could only
+    -- ever render wrapped; skip it and just clear to the resting prompt.
     if bottom_job then
-      pcall(vim.api.nvim_chan_send, bottom_job, 'command clear; fastfetch\n')
+      local cmd = collapse_bottom and 'command clear\n' or 'command clear; fastfetch\n'
+      pcall(vim.api.nvim_chan_send, bottom_job, cmd)
     end
 
     -- Splash rendered: the last startup milestone is done.
