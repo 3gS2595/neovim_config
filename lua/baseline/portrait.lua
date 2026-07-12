@@ -412,9 +412,14 @@ local function kitty_transmit(image_id, path)
   local c = kitty.codes.control
   -- Over SSH the terminal can't read our filesystem, so we ship the PNG bytes
   -- (direct); locally we hand it the path and let it read the file itself.
-  local medium = kitty.ssh and c.transmit_medium.direct or c.transmit_medium.file
+  -- Native Windows also ships bytes: it's the exact pipeline the SSH sessions
+  -- already prove out, whereas the file medium would be the one leg only
+  -- Windows exercises (ConPTY + path-shape quirks, for zero upside -- the
+  -- transmit happens once).
+  local direct = kitty.ssh or vim.fn.has('win32') == 1
+  local medium = direct and c.transmit_medium.direct or c.transmit_medium.file
   local payload
-  if kitty.ssh then
+  if direct then
     local fd = io.open(path, 'rb')
     if not fd then
       return false
