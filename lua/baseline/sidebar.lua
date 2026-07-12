@@ -404,12 +404,16 @@ local function toggle_tree()
         pcall(api.nvim_win_set_height, b.win, h)
       end
     end
+    -- rebuild_column keeps the head HIDDEN (kitty paints hit the terminal
+    -- immediately, so a paint at the container's current half-view width would
+    -- flash a huge head). Squeeze the column to 0 first, THEN reveal: the head
+    -- appears at the sweep's starting size and grows with it.
     portrait.rebuild_column(container)
     layout.set_treecol(portrait.tree_win())
-    -- Squeeze it to 0 before the first redraw (no full-width flash), then ease open.
     api.nvim_set_current_win(code)
     relax_winmin()
     pcall(api.nvim_win_set_width, portrait.tree_win() or container, 0)
+    portrait.set_hidden(false)
     animate(p, 0, p.saved or 28, set_tree_width, function()
       p.collapsed = false
       sync_winmin()

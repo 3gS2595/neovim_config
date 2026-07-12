@@ -654,22 +654,28 @@ local function kitty_show(pane, yi, pi)
     if n >= SLICE_STRIDE - 1 then
       break -- slice-id space exhausted (never in practice); drop the leftovers
     end
-    n = n + 1
-    -- Crop the source proportionally: this slice covers a fraction of the g.width
-    -- x g.height cell box, so it shows the same fraction of the pose's cw x ch
-    -- source pixels. Shared edges go through the same floor(), so adjacent
-    -- slices meet seamlessly in source space.
-    local x0 = math.floor((r.col - g.col) / g.width * cw)
-    local x1 = math.floor((r.col + r.width - g.col) / g.width * cw)
-    local y0 = math.floor((r.row - g.row) / g.height * ch)
-    local y1 = math.floor((r.row + r.height - g.row) / g.height * ch)
-    M.kitty_place(
-      M.config.image_id,
-      pane.placement_id * SLICE_STRIDE + n,
-      { x = yi * cw + x0, y = pi * ch + y0, w = math.max(1, x1 - x0), h = math.max(1, y1 - y0) },
-      { col = r.col, row = r.row, cols = r.width, rows = r.height },
-      M.config.zindex
-    )
+    -- Skip degenerate slices: the column passes through 0 cells wide while the
+    -- sidebar animates it, and a 0-cell box would go out as c=0/r=0 -- which the
+    -- protocol reads as "unspecified", rendering the crop at NATURAL pixel size
+    -- (a giant head flash) instead of not at all.
+    if r.width >= 1 and r.height >= 1 then
+      n = n + 1
+      -- Crop the source proportionally: this slice covers a fraction of the g.width
+      -- x g.height cell box, so it shows the same fraction of the pose's cw x ch
+      -- source pixels. Shared edges go through the same floor(), so adjacent
+      -- slices meet seamlessly in source space.
+      local x0 = math.floor((r.col - g.col) / g.width * cw)
+      local x1 = math.floor((r.col + r.width - g.col) / g.width * cw)
+      local y0 = math.floor((r.row - g.row) / g.height * ch)
+      local y1 = math.floor((r.row + r.height - g.row) / g.height * ch)
+      M.kitty_place(
+        M.config.image_id,
+        pane.placement_id * SLICE_STRIDE + n,
+        { x = yi * cw + x0, y = pi * ch + y0, w = math.max(1, x1 - x0), h = math.max(1, y1 - y0) },
+        { col = r.col, row = r.row, cols = r.width, rows = r.height },
+        M.config.zindex
+      )
+    end
   end
   -- A fully covered pane leaves n = 0: every slice below gets deleted and the
   -- head is simply gone until a float event re-clips it back in.
@@ -729,6 +735,10 @@ function M.set_hidden(hidden)
       end
       pane.slices = 0
     elseif pane.pose then
+      -- The geometry may have moved arbitrarily while hidden (the sidebar
+      -- collapses/rebuilds the column with the head hidden), so the cached box
+      -- is stale -- drop it and paint into wherever the square is NOW.
+      pane.sgeo = nil
       M.render_pose(pane, pane.pose[1], pane.pose[2])
     end
   end
@@ -1429,9 +1439,15 @@ function M.rebuild_column(container)
   pcall(api.nvim_set_option_value, 'winfixwidth', false, { win = container })
   pcall(api.nvim_set_option_value, 'winfixheight', false, { win = container })
 
-  state.hidden = false
+  -- The head stays HIDDEN through the rebuild: the container is still at the
+  -- full width of the vsplit it was carved from, and kitty escapes reach the
+  -- terminal immediately (independent of Neovim's redraw), so painting here
+  -- would flash a huge head for a frame before baseline.sidebar squeezes the
+  -- column to 0 for its ease-open sweep. enforce_column still sizes the panes
+  -- and seeds the pose; the caller reveals the head (M.set_hidden(false)) once
+  -- the column is at its start-of-animation size, and the sweep's WinResized
+  -- repaints grow it with the column.
   enforce_column()
-  redraw(pane)
 end
 
 -- Drop the sheet from the terminal and reset every pane's geometry, so a rebuilt atlas
