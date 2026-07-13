@@ -409,6 +409,19 @@ local function build()
 end
 
 function M.setup()
+  -- Inject the callbacks baseline.sidebar reports panel state through
+  -- (collapsed flags, replacement window handles) and the splash_win getter it
+  -- finds the bottom pane with. sidebar must not require layout back -- layout
+  -- sits above it and requires it for the startup collapse -- so every
+  -- coupling point lives here, on layout's side.
+  require('baseline.sidebar').wire({
+    splash_win = M.splash_win,
+    set_tree_collapsed = M.set_tree_collapsed,
+    set_bottom_collapsed = M.set_bottom_collapsed,
+    set_treecol = M.set_treecol,
+    set_bottom = M.set_bottom,
+  })
+
   -- Restore the startup pane proportions (tree width, Claude width, bottom
   -- terminal height) after any manual resizing.
   vim.api.nvim_create_user_command('LayoutReset', M.reset, {

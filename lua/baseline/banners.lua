@@ -12,31 +12,30 @@
 
 local api = vim.api
 local frameclock = require('baseline.frameclock')
+local theme = require('baseline.theme')
 local M = {}
 
 M.config = {
-  heart = '♡',
   -- Columns kept free for the winbar's own sections when filling the banner.
   reserve = 30,
   -- Draw an outer heart frame on the window-facing pane edges (left column,
   -- right column, bottom row) so every edge pane closes into a rectangle. The
   -- top is left to the tab/banner row, which already caps the top panes.
   border = true,
-  -- Foreground colour for everything.
-  fg = '#ff5f87',
 }
 
 -- Horizontal banner: ' ♡ ' tiled to fit `width` display columns. Memoized --
 -- winbar expressions are re-evaluated constantly and the same few pane widths
--- recur (config.heart is fixed for the session, so the cache never staled).
+-- recur (the theme hook in setup() flushes the cache when the glyph changes).
 local build_cache = {}
 function M.build(width)
   local line = build_cache[width]
   if not line then
-    -- Two '─' per gap, not one: terminal cells are roughly twice as tall as
-    -- wide, so a single-column dash reads shorter than the single-row '│'
+    local g = theme.glyphs
+    -- Two dashes per gap, not one: terminal cells are roughly twice as tall as
+    -- wide, so a single-column dash reads shorter than the single-row vbar
     -- used in the vertical separators (heart_lines below) unless doubled.
-    line = width >= 4 and string.rep(M.config.heart .. '──', math.floor(width / 3)) or ''
+    line = width >= 4 and string.rep(g.heart .. g.hdash .. g.hdash, math.floor(width / 3)) or ''
     build_cache[width] = line
   end
   return line
@@ -57,100 +56,55 @@ end
 
 -- `busy` guards against the WinClosed events our own teardown fires (and against
 -- ensure_edges' WinNew re-entering schedule_redraw). Burst coalescing now lives
--- in the shared frame clock (baseline.frameclock). `pool` holds the overlay
--- floats, reused across redraws: `used` counts how many the current redraw has
--- claimed, and anything beyond it is closed afterwards.
-local overlay = { enabled = true, pool = {}, used = 0, busy = false }
+-- in the shared frame clock (baseline.frameclock); float pooling/reuse in the
+-- shared engine (baseline.overlay) -- each redraw claims its floats
+-- positionally between pool:begin()/pool:finish().
+local overlay = { enabled = true, busy = false }
+local pool = require('baseline.overlay').new('banners')
 
--- Heart fill for a float: hearts alternating with '│' down a 1-column
--- float, or with '──' across a '♡──' tiled row (the horizontal window-edge /
--- tree-cap rows). Two dashes per gap, not one -- terminal cells are roughly
+-- Heart fill for a float: hearts alternating with the vbar down a 1-column
+-- float, or with doubled dashes across a tiled row (the horizontal window-edge
+-- / tree-cap rows). Two dashes per gap, not one -- terminal cells are roughly
 -- twice as tall as wide, so a single-column dash reads shorter than the
--- single-row '│' used vertically unless doubled.
+-- single-row vbar used vertically unless doubled.
 local function heart_lines(width, height)
+  local g = theme.glyphs
   if width == 1 then
     local lines = {}
     for i = 1, height do
-      lines[i] = (i % 2 == 1) and M.config.heart or '│'
+      lines[i] = (i % 2 == 1) and g.heart or g.vbar
     end
     return lines
   end
-  local line = string.rep(M.config.heart .. '──', math.floor(width / 3))
+  local line = string.rep(g.heart .. g.hdash .. g.hdash, math.floor(width / 3))
   local rem = width % 3
   if rem == 1 then
-    line = line .. M.config.heart
+    line = line .. g.heart
   elseif rem == 2 then
-    line = line .. M.config.heart .. '─'
+    line = line .. g.heart .. g.hdash
   end
   return { line }
 end
 
--- Claim the next pooled float and shape it to the given rectangle, creating
--- one only when the pool runs dry. On the common no-op relayout every float
--- matches its previous signature and nothing is touched at all; a moved
--- separator is repositioned in place instead of destroyed and recreated.
--- zindex: 30 keeps separators below typical plugin floats (telescope/noice) so
--- those cover us; junction floats pass 36 (just above the pane-tab overlay at
--- 35) so their heart wins at the crossing column. Both stay below plugins.
+-- Claim the next pooled float (positional auto-key: the nth draw per redraw
+-- reuses the nth float, so a moved separator is repositioned in place instead
+-- of destroyed and recreated). zindex: theme.Z.separator keeps separators
+-- below typical plugin floats (telescope/noice) so those cover us; junction
+-- floats pass theme.Z.junction (just above the pane-tab overlay) so their
+-- heart wins at the crossing column. Both stay below plugins.
 local function draw(row, col, width, height, zindex)
   if width < 1 or height < 1 then
     return
   end
-  local sig = row .. ':' .. col .. ':' .. width .. ':' .. height .. ':' .. zindex
-  local n = overlay.used + 1
-  local slot = overlay.pool[n]
-  if slot and not api.nvim_win_is_valid(slot.win) then
-    slot = nil
-  end
-  if slot then
-    overlay.used = n
-    if slot.sig == sig then
-      return
-    end
-    if slot.dims ~= width .. 'x' .. height then
-      api.nvim_buf_set_lines(slot.buf, 0, -1, false, heart_lines(width, height))
-    end
-    api.nvim_win_set_config(slot.win, {
-      relative = 'editor',
-      row = row,
-      col = col,
-      width = width,
-      height = height,
-      zindex = zindex,
-    })
-    slot.sig, slot.dims = sig, width .. 'x' .. height
-    return
-  end
-  local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = 'wipe'
-  api.nvim_buf_set_lines(buf, 0, -1, false, heart_lines(width, height))
-  local ok, win = pcall(api.nvim_open_win, buf, false, {
-    relative = 'editor',
+  pool:claim(nil, {
     row = row,
     col = col,
     width = width,
     height = height,
-    focusable = false,
     zindex = zindex,
-    style = 'minimal',
-    noautocmd = true, -- creating the float must not retrigger our own redraw
+    lines = heart_lines(width, height),
+    winhl = 'Normal:BannerVSep,NormalNC:BannerVSep',
   })
-  if ok then
-    vim.wo[win].winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
-    overlay.used = n
-    overlay.pool[n] = { win = win, buf = buf, sig = sig, dims = width .. 'x' .. height }
-  end
-end
-
--- Close every pooled float the current redraw did not claim.
-local function trim_pool()
-  for i = overlay.used + 1, #overlay.pool do
-    local slot = overlay.pool[i]
-    if slot and api.nvim_win_is_valid(slot.win) then
-      pcall(api.nvim_win_close, slot.win, true)
-    end
-    overlay.pool[i] = nil
-  end
 end
 
 -- ---------------------------------------------------------------------------
@@ -184,11 +138,11 @@ local function destroy_edge(side)
   end
 end
 
--- Blank the left edge's hearts ABOVE editor row `from` (0-based). The portrait
--- squares at the top of the tree column keep a clean top and left edge -- the
--- frame "begins" at the tree box's top corner (the seam row, where the tree's
--- heart cap meets it) and runs down from there. Buffer line i renders at
--- editor row i: the edge window sits at row 1, just below the tabline.
+-- Blank the left edge's hearts ABOVE editor row `from` (0-based). A border
+-- decorator raises `from` when the frame should "begin" further down (the
+-- portrait decorator anchors it at the tree box's top corner, so the squares
+-- above keep a clean top and left edge). Buffer line i renders at editor
+-- row i: the edge window sits at row 1, just below the tabline.
 local function paint_left_edge(from)
   local win = edge.left
   if not (win and api.nvim_win_is_valid(win)) then
@@ -198,16 +152,17 @@ local function paint_left_edge(from)
     return
   end
   local buf = api.nvim_win_get_buf(win)
+  local g = theme.glyphs
   local lines = {}
   for i = 1, 500 do
-    lines[i] = i < from and '' or ((i - from) % 2 == 0 and M.config.heart or '│')
+    lines[i] = i < from and '' or ((i - from) % 2 == 0 and g.heart or g.vbar)
   end
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
   -- Full column (no tree to stop at): the winbar row is the top corner heart,
   -- like the right edge. Otherwise blank -- the portrait sits above the seam.
-  vim.wo[win].winbar = from <= 1 and '%#BannerVSep#' .. M.config.heart or ' '
+  vim.wo[win].winbar = from <= 1 and '%#BannerVSep#' .. g.heart or ' '
   edge.left_from = from
 end
 
@@ -223,7 +178,7 @@ local function make_edge(side)
   vim.bo[buf].swapfile = false
   local hearts = {}
   for i = 1, 500 do -- far more rows than any screen; EOB '~' never shows
-    hearts[i] = (i % 2 == 1) and M.config.heart or '│'
+    hearts[i] = (i % 2 == 1) and theme.glyphs.heart or theme.glyphs.vbar
   end
   api.nvim_buf_set_lines(buf, 0, -1, false, hearts)
   vim.bo[buf].modifiable = false
@@ -251,7 +206,7 @@ local function make_edge(side)
   -- keeps it blank so the portrait above the tree gets no border
   -- (paint_left_edge swaps the heart in when the column runs full height with
   -- no tree to stop at).
-  wo.winbar = side == 'right' and '%#BannerVSep#' .. M.config.heart or ' '
+  wo.winbar = side == 'right' and '%#BannerVSep#' .. theme.glyphs.heart or ' '
   wo.winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
   wo.number = false
   wo.relativenumber = false
@@ -318,20 +273,49 @@ function M.left_overhead()
 end
 
 -- ---------------------------------------------------------------------------
+-- Border decorators
+-- ---------------------------------------------------------------------------
+--
+-- Consumers that need frame pieces beyond the plain separators/edges register
+-- a callback here instead of being special-cased in the redraw (baseline.portrait
+-- closes the file-tree box and anchors the left edge at its top corner). Each
+-- decorator runs once per border redraw with a ctx:
+--   wins          : snapshot of every normal window ({top,left,width,height,
+--                   has_winbar,ft}, 0-based editor cells)
+--   content_left  : the leftmost CONTENT column (just inside the left edge
+--                   window and its blank gap column; 0 when the frame is off)
+--   draw          : draw(row, col, width, height, zindex) -- a heart-filled
+--                   float from the shared overlay pool
+--   left_edge_from: editor row the left edge's hearts start at (1 = the full
+--                   column); a decorator may RAISE it so the frame "begins"
+--                   at its own top corner
+local decorators = {}
+
+function M.register_border_decorator(name, fn)
+  for _, d in ipairs(decorators) do
+    if d.name == name then
+      d.fn = fn
+      return
+    end
+  end
+  decorators[#decorators + 1] = { name = name, fn = fn }
+end
+
+-- ---------------------------------------------------------------------------
 -- Redraw
 -- ---------------------------------------------------------------------------
 
 local function redraw()
   overlay.busy = true
-  overlay.used = 0
+  pool:begin()
   if overlay.enabled then
     -- pcall: creating a split fires WinNew synchronously, and a third-party
     -- handler that errors must not leave overlay.busy stuck.
     pcall(ensure_edges)
 
     -- Snapshot every non-floating, non-edge window ONCE; every pass below
-    -- (separators, portrait skip-rows, tree box) works off this table instead
-    -- of re-walking the window list and re-querying the API.
+    -- (separators, border decorators) works off this table instead of
+    -- re-walking the window list and re-querying the API.
     local wins = {}
     for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
       if api.nvim_win_get_config(win).relative == '' and not is_edge(win) then
@@ -401,11 +385,11 @@ local function redraw()
         -- 2-row tab puts the heart FILL. Extend the separator down onto that
         -- heart row so the two meet on the same line, and lift it above the
         -- pane-tab overlay so the heart shows at the crossing.
-        local zindex = 30
+        local zindex = theme.Z.separator
         local below = pane_below(bottom, col)
         if below then
           bottom = math.min(below.top, last)
-          zindex = 36
+          zindex = theme.Z.junction
         end
         draw(r.top, col, 1, bottom - r.top + 1, zindex)
       end
@@ -414,72 +398,24 @@ local function redraw()
     -- Outer window-edge frame: the left/right heart columns are the REAL edge
     -- windows (see ensure_edges above), so they never cover pane content the
     -- way the old col-0 / last-col floats did. The bottom row is the
-    -- heart-filled status line; the top is the tab rows. Only the file-tree
-    -- box seams still need floats here.
+    -- heart-filled status line; the top is the tab rows. Anything more (the
+    -- file-tree box cap) is a registered border decorator, not our knowledge.
     if M.config.border then
-      -- The leftmost CONTENT column (the tree/portrait column): just inside
-      -- the left edge window and its blank gap column.
-      local content_left = (edge.left and api.nvim_win_is_valid(edge.left)) and 2 or 0
-
-      -- Portrait rows in the left column: a float on top of a kitty graphics
-      -- placement makes some terminals (notably WezTerm over SSH) drop the
-      -- image entirely -- the tree-box seam row below must never land on one.
-      local function in_portrait(row)
-        for _, r in ipairs(wins) do
-          if r.left == content_left and r.ft == 'portrait' and row >= r.top and row <= r.top + r.height - 1 then
-            return true
-          end
-        end
-        return false
+      local ctx = {
+        wins = wins,
+        content_left = (edge.left and api.nvim_win_is_valid(edge.left)) and 2 or 0,
+        draw = draw,
+        left_edge_from = 1,
+      }
+      for _, d in ipairs(decorators) do
+        pcall(d.fn, ctx)
       end
-
-      -- File-tree box. The tree sits directly below the portrait in the left
-      -- column and runs down to the heart-filled statusline row (the column is
-      -- full height; the bottom terminal lives in the code column), so there is
-      -- deliberately no bottom heart row: the tree runs straight into the
-      -- statusline. Only the TOP seam (between the portrait and the tree) is
-      -- left open by the per-window loop -- add a heart row there so the box
-      -- closes at the top.
-      --
-      -- Draw on the blank inter-window divider row just above the tree (top-1)
-      -- when one exists, so we cover the gap rather than eat a tree line. If the
-      -- portrait abuts the tree with no divider, fall back onto the tree's own top
-      -- row -- never onto a portrait row, where a float would drop the kitty head.
-      -- Span just the tree's own columns: the vertical connector below owns the
-      -- separator column at its right edge, so the heart row must STOP one short
-      -- of it -- the row tiles "♡ " and its blank cell would otherwise land on the
-      -- separator column and overwrite the connector's heart at the corner.
-      --
-      -- The left edge's hearts start at the tree box's top corner (seam row),
-      -- so the portrait squares above it get no left border. Falls back to the
-      -- full column (row 1) when there is no tree to anchor to.
-      local ledge_from = 1
-      for _, r in ipairs(wins) do
-        if r.left == content_left and r.ft == 'NvimTree' then
-          local top_row = in_portrait(r.top - 1) and r.top or r.top - 1
-          if top_row >= 0 then
-            -- Start at column 0 so the row runs from the edge window's own
-            -- heart, across the blank gap column, along the tree's top -- one
-            -- unbroken cap whose left end IS the frame corner.
-            draw(top_row, 0, content_left + r.width, 1, 36)
-            ledge_from = math.max(1, top_row)
-            -- Close the tree box's top-right corner. The tree|code separator is
-            -- otherwise drawn only from the tree's own top row down, so the
-            -- divider row between portrait and tree is left uncovered and the
-            -- heart row above would hit a void at the corner. Draw a vertical
-            -- at the tree's right-edge column spanning just that seam gap (a
-            -- no-op when the portrait abuts the tree with no gap row).
-            draw(top_row, r.left + r.width, 1, r.top - top_row, 36)
-          end
-          break
-        end
-      end
-      paint_left_edge(ledge_from)
+      paint_left_edge(ctx.left_edge_from)
     end
   else
     destroy_edges()
   end
-  trim_pool()
+  pool:finish()
   overlay.busy = false
 end
 
@@ -503,7 +439,7 @@ function M.enable_overlay(on)
   overlay.enabled = on
   -- Hide the native vertical line when the overlay owns it; restore a plain
   -- heart on the native separator column when the overlay is off.
-  vim.opt.fillchars:append({ vert = on and ' ' or M.config.heart })
+  vim.opt.fillchars:append({ vert = on and ' ' or theme.glyphs.heart })
   schedule_redraw()
 end
 
@@ -514,11 +450,22 @@ end
 -- ---------------------------------------------------------------------------
 
 local function apply_hl()
-  api.nvim_set_hl(0, 'WinSeparator', { fg = M.config.fg, bg = 'NONE', bold = true })
-  api.nvim_set_hl(0, 'BannerVSep', { fg = M.config.fg, bg = 'NONE', bold = true })
+  api.nvim_set_hl(0, 'WinSeparator', { fg = theme.palette.pink, bg = 'NONE', bold = true })
+  api.nvim_set_hl(0, 'BannerVSep', { fg = theme.palette.pink, bg = 'NONE', bold = true })
 end
 
 function M.setup()
+  -- Theme swap: the memoized banner lines, the pooled floats' buffers and the
+  -- edge windows all bake the glyph in, so flush/destroy them and rebuild on
+  -- the next redraw (enable_overlay also refreshes the fillchars fallback).
+  theme.on_change('banners', function()
+    build_cache = {}
+    pool:reset()
+    destroy_edges()
+    apply_hl()
+    M.enable_overlay(overlay.enabled)
+  end)
+
   -- Blank the native horizontal pieces so the winbar banner is the only
   -- horizontal divider; vert is managed by enable_overlay().
   vim.opt.fillchars:append({

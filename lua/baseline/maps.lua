@@ -34,9 +34,7 @@ keymap.set('n', 'sv', ':vsplit<Return><C-w>w')
 -- those heads are never a useful focus target, so directional motion SKIPS them and
 -- only ever lands on the terminal, code, or file-tree panes.
 local api = vim.api
-local function is_portrait(win)
-  return vim.bo[api.nvim_win_get_buf(win)].filetype == 'portrait'
-end
+local is_portrait = require('baseline.panes').is_portrait
 
 -- Move focus one window in `dir`, but never leave the cursor on a portrait pane.
 -- If the move lands on a portrait, keep going the SAME direction to step over it to

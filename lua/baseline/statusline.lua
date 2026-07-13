@@ -58,29 +58,22 @@ local MODES = {
   t = { 'TERMINAL', 'StatuslineInsert' },
 }
 
-M.config = {
-  fg = '#ff5f87', -- heart colour (baseline.banners' fg, kept as a literal here
-                   -- so this file has no load-order dependency on that module)
-  yellow = '#aaaa00',
-  orange = '#ff6600',
-  red = '#870000',
-  purple = '#be19e8',
-}
+local theme = require('baseline.theme')
 
 local function apply_hl()
-  local c = M.config
+  local c = theme.palette
   -- No background: the mode block reads by font colour alone (each mode keeps
   -- the colour that used to be its block background).
-  vim.api.nvim_set_hl(0, 'StatuslineNormal', { bg = 'NONE', fg = c.red, bold = true })
+  vim.api.nvim_set_hl(0, 'StatuslineNormal', { bg = 'NONE', fg = c.dark_red, bold = true })
   vim.api.nvim_set_hl(0, 'StatuslineInsert', { bg = 'NONE', fg = c.orange, bold = true })
   vim.api.nvim_set_hl(0, 'StatuslineVisual', { bg = 'NONE', fg = c.purple, bold = true })
   vim.api.nvim_set_hl(0, 'StatuslineReplace', { bg = 'NONE', fg = c.yellow, bold = true })
   vim.api.nvim_set_hl(0, 'StatuslineCommand', { bg = 'NONE', fg = c.yellow, bold = true })
-  vim.api.nvim_set_hl(0, 'StatuslineHeart', { fg = c.fg, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'StatuslineHeart', { fg = c.pink, bg = 'NONE', bold = true })
   -- "live:" indicator (Claude edit playback, baseline.follow): heart pink when
   -- on, dimmed to the dark mode-block red when off.
-  vim.api.nvim_set_hl(0, 'StatuslineLiveOn', { fg = c.fg, bg = 'NONE', bold = true })
-  vim.api.nvim_set_hl(0, 'StatuslineLiveOff', { fg = c.red, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'StatuslineLiveOn', { fg = c.pink, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'StatuslineLiveOff', { fg = c.dark_red, bg = 'NONE', bold = true })
 
   -- Make the native chrome groups transparent so nothing but our own colours
   -- shows: the heart fill paints the WHOLE row itself (see M.render), so any
@@ -113,17 +106,19 @@ function M.render()
   local live_on = require('baseline.follow').config.enabled
   local live = ' live: ' .. (live_on and 'on' or 'off') .. ' '
   local live_hl = live_on and 'StatuslineLiveOn' or 'StatuslineLiveOff'
-  -- Tile '♡──' (2 dashes per gap: terminal cells are ~2x taller than wide, so
-  -- a single dash reads shorter than the single-row '│' banners.lua uses
-  -- vertically) from column 0 -- the bottom-LEFT frame corner heart -- up to
-  -- the live block, and ALWAYS end on a heart in the very last column: the
+  -- Tile the fill glyph (2 dashes per gap: terminal cells are ~2x taller than
+  -- wide, so a single dash reads shorter than the single-row vbar banners.lua
+  -- uses vertically) from column 0 -- the bottom-LEFT frame corner heart -- up
+  -- to the live block, and ALWAYS end on a heart in the very last column: the
   -- edge frame columns (baseline.banners) run down to the row above this one,
   -- and the corner hearts are what close the frame. The mode block float (see
   -- below) simply overlays this row when the focused window is a bottom pane.
-  local avail = math.max(0, vim.o.columns - vim.fn.strdisplaywidth(live) - 1)
-  local groups = math.floor(avail / 3)
-  local hearts = string.rep('♡──', groups) .. string.rep('─', avail - groups * 3)
-  return '%#StatuslineHeart#' .. hearts .. '%#' .. live_hl .. '#' .. live .. '%#StatuslineHeart#♡'
+  local g = theme.glyphs
+  local tilew = math.max(1, theme.dw(g.fill))
+  local avail = math.max(0, vim.o.columns - theme.dw(live) - 1)
+  local groups = math.floor(avail / tilew)
+  local hearts = string.rep(g.fill, groups) .. string.rep(g.hdash, avail - groups * tilew)
+  return '%#StatuslineHeart#' .. hearts .. '%#' .. live_hl .. '#' .. live .. '%#StatuslineHeart#' .. g.heart
 end
 
 -- ---------------------------------------------------------------------------
@@ -138,41 +133,31 @@ end
 -- and typical plugin floats (50) -- and below 50 also means baseline.portrait
 -- ignores it when deciding whether a float covers the kitty head.
 
-local block = { win = nil, buf = nil, anchor = nil, sig = nil }
+local pool = require('baseline.overlay').new('statusline')
+local anchor = nil
 
 -- A window the block can anchor to: a real tiled window, not a float and not
 -- one of baseline.banners' 1-column frame edges. When focus is elsewhere (a
 -- telescope prompt, say) the block stays on the last real window and just
 -- keeps tracking the mode -- INSERT while a plugin prompt is up is correct.
 local function anchorable(win)
-  if vim.api.nvim_win_get_config(win).relative ~= '' then
-    return false
-  end
-  local ok, is_edge = pcall(vim.api.nvim_win_get_var, win, 'banner_edge')
-  return not (ok and is_edge)
-end
-
-local function hide_block()
-  if block.win and vim.api.nvim_win_is_valid(block.win) then
-    pcall(vim.api.nvim_win_close, block.win, true)
-  end
-  block.win, block.sig = nil, nil
+  return require('baseline.panes').is_content(win)
 end
 
 local function update_block()
   local cur = vim.api.nvim_get_current_win()
   if anchorable(cur) then
-    block.anchor = cur
+    anchor = cur
   end
-  local win = block.anchor
+  local win = anchor
   if not (win and vim.api.nvim_win_is_valid(win)) then
-    hide_block()
+    pool:release('mode')
     return
   end
 
   local info = mode_info()
   local label = ' ' .. info[1] .. ' '
-  local width = vim.fn.strdisplaywidth(label)
+  local width = theme.dw(label)
   -- nvim_win_get_height excludes the winbar row while nvim_win_get_position
   -- points AT it (same convention baseline.banners works off), so top + height
   -- (+ winbar) is the first row below the window. Clamp to the statusline row
@@ -185,42 +170,15 @@ local function update_block()
   )
   local col = math.min(pos[2], math.max(0, vim.o.columns - width))
 
-  local sig = row .. ':' .. col .. ':' .. label .. ':' .. info[2]
-  if sig == block.sig and block.win and vim.api.nvim_win_is_valid(block.win) then
-    return
-  end
-  if not (block.buf and vim.api.nvim_buf_is_valid(block.buf)) then
-    block.buf = vim.api.nvim_create_buf(false, true)
-  end
-  vim.api.nvim_buf_set_lines(block.buf, 0, -1, false, { label })
-  if block.win and vim.api.nvim_win_is_valid(block.win) then
-    pcall(vim.api.nvim_win_set_config, block.win, {
-      relative = 'editor',
-      row = row,
-      col = col,
-      width = width,
-      height = 1,
-      zindex = 37,
-    })
-  else
-    local ok, w = pcall(vim.api.nvim_open_win, block.buf, false, {
-      relative = 'editor',
-      row = row,
-      col = col,
-      width = width,
-      height = 1,
-      focusable = false,
-      zindex = 37,
-      style = 'minimal',
-      noautocmd = true, -- creating the float must not retrigger our own redraw
-    })
-    if not ok then
-      return
-    end
-    block.win = w
-  end
-  vim.wo[block.win].winhighlight = 'Normal:' .. info[2]
-  block.sig = sig
+  pool:claim('mode', {
+    row = row,
+    col = col,
+    width = width,
+    height = 1,
+    zindex = theme.Z.modeblock,
+    lines = { label },
+    winhl = 'Normal:' .. info[2],
+  })
 end
 
 function M.setup()
@@ -228,6 +186,13 @@ function M.setup()
   vim.o.statusline = "%{%v:lua.require('baseline.statusline').render()%}"
 
   apply_hl()
+  -- Theme swap: re-apply the groups and force both the row (glyphs are baked
+  -- into the rendered string) and the mode block to repaint.
+  theme.on_change('statusline', function()
+    apply_hl()
+    vim.cmd('redrawstatus!')
+    require('baseline.frameclock').request('modeblock')
+  end)
   local group = vim.api.nvim_create_augroup('BaselineStatusline', { clear = true })
   vim.api.nvim_create_autocmd('ColorScheme', { group = group, callback = apply_hl })
 

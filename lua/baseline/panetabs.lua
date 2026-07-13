@@ -28,29 +28,21 @@
 --   'terms' -> terminal buffers       (the code column's bottom terminal pane)
 -- Untagged panes fall back to the heart banner in the winbar.
 
+local theme = require('baseline.theme')
 local M = {}
 
+-- Colours (theme.palette): pink = inactive tab + fill, orange = active tab,
+-- red = × button, gold = grabbed tab (eases from white down to gold on each
+-- slot hop, so switches feel smoothed). Glyphs (theme.glyphs): the tab
+-- outline/side/close characters and the fill tile beside the tabs.
 M.config = {
-  fg = '#ff5f87', -- inactive tab + pattern fill colour
-  active = '#ff6600', -- active tab
-  close = '#ff5555', -- × button
-  grab = '#ffd24a', -- tab currently being drag-reordered ('lifted') -- eases
-  -- from `grab_peak` down to this on each slot hop, so switches feel smoothed.
-  grab_peak = '#ffffff',
-  fill = '♡──', -- repeated to fill row 2 beside the tabs (2 dashes per gap:
-  -- terminal cells are ~2x taller than wide, so a single dash reads shorter
-  -- than the single-row '│' used in banners.lua's vertical separators)
   -- Inset the tabs by this many display columns, so the separator pattern shows
   -- to their LEFT too (a small gap from the pane edge before the first tab),
   -- matching the trailing fill. 0 = tabs flush against the left edge.
   lead = 4,
 }
 
-local TL, TR, TOP, SIDE, CLOSE = '╭', '╮', '─', '│', '×'
-
-local function dw(s)
-  return vim.fn.strdisplaywidth(s)
-end
+local dw = theme.dw
 
 -- Escape statusline/winbar metacharacters in user-derived text (file names can
 -- contain '%', which would otherwise start a winbar item).
@@ -59,20 +51,7 @@ local function esc(s)
 end
 
 -- Truncate/pad `s` to exactly `w` display columns.
-local function trunc(s, w)
-  local out, used = {}, 0
-  for _, ch in ipairs(vim.fn.split(s, '\\zs')) do
-    local cw = dw(ch)
-    if used + cw > w then
-      break
-    end
-    out[#out + 1], used = ch, used + cw
-  end
-  if used < w then
-    out[#out + 1] = string.rep(' ', w - used)
-  end
-  return table.concat(out)
-end
+local trunc = theme.trunc
 
 -- Truncate `s` to at most `w` display columns (multibyte-safe, unlike a byte
 -- :sub), marking the cut with an ellipsis. Used both to cap titles at capture
@@ -87,16 +66,33 @@ local function fit_label(s, w)
   return (trunc(s, w - 1):gsub('%s+$', '')) .. '…'
 end
 
--- The tab fill (M.config.fill), repeated to `w` display columns.
+-- The tab fill (theme.glyphs.fill), repeated to `w` display columns.
 local function pattern(w)
-  if w <= 0 then
-    return ''
+  return theme.tile(theme.glyphs.fill, w)
+end
+
+-- Click-region registry -------------------------------------------------------
+--
+-- Other modules' clickable UI hooks into THE global left-button router (see
+-- M.setup) here instead of mapping <LeftMouse> themselves -- two modules each
+-- mapping it globally clobber each other (last setup wins). Handlers run in
+-- ascending priority BEFORE the tab rows' own hit test; each gets the
+-- getmousepos() table and returns true to consume the press (the router then
+-- swallows the rest of that gesture too). Registered: baseline.sidebar's
+-- collapse handles (10), baseline.portrait's playback button (20).
+local click_regions = {}
+
+function M.register_click_region(name, priority, fn)
+  for i, r in ipairs(click_regions) do
+    if r.name == name then
+      table.remove(click_regions, i)
+      break
+    end
   end
-  local f = M.config.fill
-  if not f or f == '' then
-    return string.rep(' ', w)
-  end
-  return trunc(f:rep(math.ceil(w / math.max(1, dw(f)))), w)
+  click_regions[#click_regions + 1] = { name = name, priority = priority, fn = fn }
+  table.sort(click_regions, function(a, b)
+    return a.priority < b.priority
+  end)
 end
 
 -- Window/buffer tagging -----------------------------------------------------
@@ -262,6 +258,9 @@ local grab_fg = nil
 local GRAB_PULSE_MS = 140
 
 local function build(win, role, width)
+  -- Tab chrome glyphs, read per build so a live theme swap repaints with them.
+  local gl = theme.glyphs
+  local TL, TR, TOP, SIDE, CLOSE = gl.tab_tl, gl.tab_tr, gl.tab_top, gl.tab_side, gl.tab_close
   local cur = vim.api.nvim_win_get_buf(win)
   local top, thl, bodies, clicks = {}, {}, {}, {}
   local disp, tb = 0, 0 -- display column / tops byte cursor
@@ -407,13 +406,13 @@ local function build(win, role, width)
   return { text = table.concat(top), hl = thl }, table.concat(bodies), clicks
 end
 
--- State for the row-1 overlays and the row-2 click ranges. `tops` maps a
--- content window to its overlay {win, buf, sig}; `clicks` maps a content
--- window to the display-column ranges of the tabs its winbar currently shows
--- (refreshed both by M.winbar and by the overlay redraw).
+-- State for the row-1 overlays and the row-2 click ranges. The overlays live
+-- in a shared pool (baseline.overlay) keyed by content window; `clicks` maps a
+-- content window to the display-column ranges of the tabs its winbar currently
+-- shows (refreshed both by M.winbar and by the overlay redraw).
 local frameclock = require('baseline.frameclock')
-local ns = vim.api.nvim_create_namespace('panetabs_tops')
-local ov = { tops = {}, clicks = {}, in_redraw = false }
+local ov = { clicks = {}, in_redraw = false }
+local tops_pool = require('baseline.overlay').new('panetabs')
 
 -- Winbar component baseline.winbar calls: the tab title row for tagged panes,
 -- else the heart banner. `win` defaults to the current window; baseline.winbar
@@ -663,24 +662,6 @@ end
 
 -- Row 1 floating overlay (the ╭──╮ tab tops) ---------------------------------
 
-local function destroy_tops(cwin)
-  local h = ov.tops[cwin]
-  if h then
-    if vim.api.nvim_win_is_valid(h.win) then
-      pcall(vim.api.nvim_win_close, h.win, true)
-    end
-    ov.tops[cwin] = nil
-  end
-end
-
-local function paint(buf, text, hl)
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text })
-  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  for _, h in ipairs(hl) do
-    pcall(vim.api.nvim_buf_set_extmark, buf, ns, 0, h[1], { end_col = h[2], hl_group = h[3] })
-  end
-end
-
 local function update_tops(cwin, role)
   local width = vim.api.nvim_win_get_width(cwin)
   local tops, _, clicks = build(cwin, role, width)
@@ -690,24 +671,21 @@ local function update_tops(cwin, role)
   -- the blank tabline row (row 0) for top-edge panes.
   local row, col = pos[1] - 1, pos[2]
   if #clicks == 0 or width < 2 or row < 0 then
-    destroy_tops(cwin)
+    tops_pool:release(cwin)
     return
   end
-  -- The overlay is only repainted when this signature changes. Fold in the
-  -- highlight ranges, not just the outline text: reordering same-width tabs
-  -- leaves the text (identical ╭──╮ cells) unchanged while moving the active
-  -- colour to a different column, so text alone would skip the repaint and
-  -- strand the active outline on the old tab. hl encodes each cell's group and
-  -- position, so any active-tab move -- reorder OR plain tab switch -- shifts
-  -- it. (Row 2's winbar carries inline highlights, so Neovim repaints it every
-  -- redraw.) And when this pane shows the grabbed tab, fold in its live eased
-  -- colour so a colour-only pulse frame still repaints the float in step with
-  -- the winbar -- otherwise the group-name-based hlsig alone would be unchanged
-  -- and row 1 would freeze while row 2 keeps animating.
-  local hlsig, grabsig = {}, ''
-  for _, x in ipairs(tops.hl) do
-    hlsig[#hlsig + 1] = x[1] .. x[3]
+  -- The extmarks carry each cell's group and position, so any active-tab move
+  -- -- reorder OR plain tab switch -- changes the pool's content signature and
+  -- repaints, even when the outline text (identical ╭──╮ cells) is unchanged.
+  local marks = {}
+  for _, h in ipairs(tops.hl) do
+    marks[#marks + 1] = { 0, h[1], h[2], h[3] }
   end
+  -- When this pane shows the grabbed tab, fold its live eased colour into the
+  -- signature so a colour-only pulse frame still repaints the float in step
+  -- with the winbar -- otherwise the group-name-based marks alone would be
+  -- unchanged and row 1 would freeze while row 2 keeps animating.
+  local grabsig = ''
   if grabbed then
     for _, c in ipairs(clicks) do
       if c.buf == grabbed then
@@ -716,44 +694,21 @@ local function update_tops(cwin, role)
       end
     end
   end
-  local sig = table.concat({ row, col, width, tops.text, table.concat(hlsig, ','), grabsig }, '|')
-  local h = ov.tops[cwin]
-  if h and vim.api.nvim_win_is_valid(h.win) then
-    if h.sig ~= sig then
-      pcall(vim.api.nvim_win_set_config, h.win, {
-        relative = 'editor',
-        row = row,
-        col = col,
-        width = width,
-        height = 1,
-      })
-      paint(h.buf, tops.text, tops.hl)
-      h.sig = sig
-    end
-    return
-  end
-  destroy_tops(cwin)
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = 'wipe'
-  paint(buf, tops.text, tops.hl)
-  local ok, win = pcall(vim.api.nvim_open_win, buf, false, {
-    relative = 'editor',
+  tops_pool:claim(cwin, {
     row = row,
     col = col,
     width = width,
     height = 1,
-    focusable = false, -- clicks live on the winbar row; this row has none
-    zindex = 35,
-    style = 'minimal',
-    noautocmd = true,
+    zindex = theme.Z.tabtops,
+    lines = { tops.text },
+    marks = marks,
+    winhl = 'Normal:PaneTabBar',
+    sig_extra = grabsig,
   })
-  if ok then
-    vim.wo[win].winhighlight = 'Normal:PaneTabBar'
-    ov.tops[cwin] = { win = win, buf = buf, sig = sig }
-  end
 end
 
 local function redraw()
+  tops_pool:begin()
   local seen = {}
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_config(win).relative == '' and role_of(win) then
@@ -761,11 +716,7 @@ local function redraw()
       update_tops(win, role_of(win))
     end
   end
-  for cwin in pairs(ov.tops) do
-    if not seen[cwin] then
-      destroy_tops(cwin)
-    end
-  end
+  tops_pool:finish() -- closes tops for panes that lost their role or window
   for cwin in pairs(ov.clicks) do
     if not seen[cwin] then
       ov.clicks[cwin] = nil
@@ -827,7 +778,7 @@ local function grab_tick()
   end
   local t = math.min(1, (vim.uv.now() - grab_pulse) / GRAB_PULSE_MS)
   local eased = 1 - (1 - t) * (1 - t) -- easeOut
-  grab_fg = mix(M.config.grab_peak, M.config.grab, eased)
+  grab_fg = mix(theme.palette.white, theme.palette.gold, eased)
   vim.api.nvim_set_hl(0, 'PaneTabGrab', { fg = grab_fg, bg = 'NONE', bold = true })
   repaint_all()
   if t < 1 then
@@ -838,18 +789,27 @@ end
 -- Setup ---------------------------------------------------------------------
 
 local function apply_hl()
-  local c = M.config
-  vim.api.nvim_set_hl(0, 'PaneTabTop', { fg = c.active, bg = 'NONE', bold = true })
-  vim.api.nvim_set_hl(0, 'PaneTabTopNC', { fg = c.fg, bg = 'NONE' })
-  vim.api.nvim_set_hl(0, 'PaneTabGrab', { fg = c.grab, bg = 'NONE', bold = true })
-  vim.api.nvim_set_hl(0, 'PaneTabClose', { fg = c.close, bg = 'NONE', bold = true })
-  vim.api.nvim_set_hl(0, 'PaneTabFill', { fg = c.fg, bg = 'NONE', bold = true })
-  vim.api.nvim_set_hl(0, 'PaneTabMore', { fg = c.active, bg = 'NONE', bold = true })
+  local c = theme.palette
+  vim.api.nvim_set_hl(0, 'PaneTabTop', { fg = c.orange, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'PaneTabTopNC', { fg = c.pink, bg = 'NONE' })
+  vim.api.nvim_set_hl(0, 'PaneTabGrab', { fg = c.gold, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'PaneTabClose', { fg = c.red, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'PaneTabFill', { fg = c.pink, bg = 'NONE', bold = true })
+  vim.api.nvim_set_hl(0, 'PaneTabMore', { fg = c.orange, bg = 'NONE', bold = true })
   vim.api.nvim_set_hl(0, 'PaneTabBar', { bg = 'NONE' })
 end
 
 function M.setup()
   apply_hl()
+  -- Theme swap: the tops overlays bake the outline glyphs into their buffers
+  -- and their signatures wouldn't notice a glyph/colour-only change -- destroy
+  -- them so the next frame rebuilds from the new theme, and repaint row 2.
+  theme.on_change('panetabs', function()
+    apply_hl()
+    tops_pool:reset()
+    schedule()
+    vim.cmd('redrawstatus!')
+  end)
   -- in_redraw guards against update_tops' autocmds re-entering schedule() while
   -- this pass runs (see schedule); the clock itself already serialises frames.
   frameclock.register('panetabs', function()
@@ -935,9 +895,9 @@ function M.setup()
   -- (the click drops the terminal to normal mode; press i/a to resume).
   --
   -- Regions, in priority order:
-  --  * The portrait pane doubles as a BUTTON: left-clicking it toggles live
-  --    Claude-edit playback (baseline.follow / the statusline's "live:"
-  --    indicator) instead of focusing the pane.
+  --  * Registered click regions (M.register_click_region): the sidebar
+  --    collapse handles, the portrait playback button, whatever else other
+  --    modules hook in.
   --  * The tab title rows (M._click).
   --  * A click that falls through and lands in ANY terminal pane (Claude, the
   --    bottom shell, all of them) auto-enters terminal-mode, so clicking a
@@ -972,25 +932,14 @@ function M.setup()
   local function route(key)
     local mp = vim.fn.getmousepos()
     drag = nil
-    -- The tree-column collapse handle sits on the tree|code separator; it hit-
-    -- tests by screen coordinate (not winid), so check it before the winid-based
-    -- regions below. On a hit it schedules the toggle and we swallow the click.
-    if require('baseline.sidebar').click(mp) then
-      swallowed = true
-      return ''
-    end
-    if
-      mp.winid ~= 0
-      and vim.api.nvim_win_is_valid(mp.winid)
-      and vim.bo[vim.api.nvim_win_get_buf(mp.winid)].filetype == 'portrait'
-    then
-      -- Toggle scheduled out of the expr context (expr evaluation runs under
-      -- textlock); consume the click so focus never lands on the portrait.
-      vim.schedule(function()
-        require('baseline.follow').toggle()
-      end)
-      swallowed = true
-      return ''
+    -- Registered regions first (they may hit-test by raw screen coordinate,
+    -- like the sidebar handles sitting on separator columns, so they get the
+    -- press before any winid-based region). A truthy return consumes it.
+    for _, r in ipairs(click_regions) do
+      if r.fn(mp) then
+        swallowed = true
+        return ''
+      end
     end
     if M._click() then
       swallowed = true

@@ -88,11 +88,8 @@ local EXPR = "%{%v:lua.require('baseline.winbar').render()%}"
 --           starts right under the tree box's heart cap
 --   EXPR -> everything else (tabs on tagged panes, banner/diag elsewhere)
 local function desired(win)
-  if vim.api.nvim_win_get_config(win).relative ~= '' then
-    return nil
-  end
-  local ok, is_edge = pcall(vim.api.nvim_win_get_var, win, 'banner_edge')
-  if ok and is_edge then
+  local panes = require('baseline.panes')
+  if panes.is_float(win) or panes.is_edge(win) then
     return nil
   end
   -- baseline.sidebar sets this while a pane is collapsed so its tab row (winbar)

@@ -20,21 +20,39 @@
 -- is dropped (portrait.set_hidden) just before its window closes.
 --
 -- Clicks are NOT wired as their own <LeftMouse> map -- baseline.panetabs owns the
--- one global left-button router, and it calls M.click() (screen-coordinate hit
--- test against each handle's rect) before its own regions. baseline.layout is told
--- when a panel collapses (set_tree_collapsed / set_bottom_collapsed there) so its
--- OS-resize size restore doesn't fight the sliver.
+-- one global left-button router; setup() registers M.click (screen-coordinate hit
+-- test against each handle's rect) as a click region there. The layout
+-- orchestrator is told when a panel collapses (so its OS-resize size restore
+-- doesn't fight the sliver) through callbacks it injects via M.wire -- sidebar
+-- itself never requires baseline.layout, which sits above it and requires it back.
 
 local api = vim.api
 local frameclock = require('baseline.frameclock')
+local theme = require('baseline.theme')
+local panes = require('baseline.panes')
 local M = {}
 
+-- Callbacks into the layout orchestrator, injected by baseline.layout at setup
+-- (M.wire). No-op defaults so the handles still work standalone -- in a session
+-- where the custom startup layout was never built, splash_win() returning nil
+-- just means there is no bottom pane to hang a handle on.
+local layout_hooks = {
+  splash_win = function() return nil end, -- the bottom terminal window, or nil
+  set_tree_collapsed = function(_) end,
+  set_bottom_collapsed = function(_) end,
+  set_treecol = function(_) end, -- new tree-column window after a rebuild
+  set_bottom = function(_) end, -- new bottom terminal window after a re-split
+}
+
+function M.wire(hooks)
+  for k, v in pairs(hooks) do
+    layout_hooks[k] = v
+  end
+end
+
+-- Arrow glyphs come from theme.glyphs (tree_close/tree_open/bottom_close/
+-- bottom_open); the arrow colour is theme.palette.gold (panetabs' grab gold).
 M.config = {
-  tree_close = '◂', -- tree open: click to collapse (column slides left)
-  tree_open = '▸', -- tree collapsed: click to expand
-  bottom_close = '▾', -- terminal open: click to collapse (pane slides down)
-  bottom_open = '▴', -- terminal collapsed: click to expand
-  icon_fg = '#ffd24a', -- the arrow's colour (matches panetabs' grab gold)
   collapsed_size = 0, -- fully gone: only the separator + handle remain
   duration = 220, -- ms for the open/close sweep
 }
@@ -46,11 +64,9 @@ M.config = {
 -- rectangle (0-based editor cells) for the click router, or nil when the panel
 -- has no window to attach to.
 local panels = {
-  tree = { collapsed = false, saved = nil, anim = { timer = nil, active = false }, rect = nil, btn = { win = nil, buf = nil, sig = nil } },
-  bottom = { collapsed = false, saved = nil, anim = { timer = nil, active = false }, rect = nil, btn = { win = nil, buf = nil, sig = nil } },
+  tree = { collapsed = false, saved = nil, anim = { timer = nil, active = false }, rect = nil },
+  bottom = { collapsed = false, saved = nil, anim = { timer = nil, active = false }, rect = nil },
 }
-
-local ns = api.nvim_create_namespace('sidebar_toggle')
 
 -- Zero-collapse plumbing -----------------------------------------------------
 --
@@ -89,14 +105,11 @@ local function focus_away(wins)
   end
   local fallback
   for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
-    if not excluded[w] and api.nvim_win_is_valid(w) and api.nvim_win_get_config(w).relative == '' then
-      local oke, e = pcall(api.nvim_win_get_var, w, 'banner_edge')
-      if not (oke and e) then
-        fallback = fallback or w
-        if vim.bo[api.nvim_win_get_buf(w)].buftype == '' then
-          api.nvim_set_current_win(w) -- a real file pane (the code view): prefer it
-          return
-        end
+    if not excluded[w] and api.nvim_win_is_valid(w) and panes.is_content(w) then
+      fallback = fallback or w
+      if vim.bo[api.nvim_win_get_buf(w)].buftype == '' then
+        api.nvim_set_current_win(w) -- a real file pane (the code view): prefer it
+        return
       end
     end
   end
@@ -105,23 +118,10 @@ local function focus_away(wins)
   end
 end
 
--- The code view: the leftmost normal (buftype '') content window. While the tree
--- column is fully collapsed (closed) this is the window sitting where the column
--- was, and the one we re-split the column off on expand.
-local function code_win()
-  local best
-  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
-    if api.nvim_win_is_valid(w) and api.nvim_win_get_config(w).relative == '' then
-      if vim.bo[api.nvim_win_get_buf(w)].buftype == '' then
-        local oke, e = pcall(api.nvim_win_get_var, w, 'banner_edge')
-        if not (oke and e) and (not best or api.nvim_win_get_position(w)[2] < api.nvim_win_get_position(best)[2]) then
-          best = w
-        end
-      end
-    end
-  end
-  return best
-end
+-- The code view (baseline.panes). While the tree column is fully collapsed
+-- (closed) this is the window sitting where the column was, and the one we
+-- re-split the column off on expand.
+local code_win = panes.code_win
 
 -- Geometry -------------------------------------------------------------------
 
@@ -155,7 +155,7 @@ end
 -- The bottom terminal pane (the fastfetch splash pane), or nil when the custom
 -- layout was never built. Height excludes the winbar; total rows adds it back.
 local function bottom_pane()
-  local win = require('baseline.layout').splash_win()
+  local win = layout_hooks.splash_win()
   if not (win and api.nvim_win_is_valid(win)) then
     return nil
   end
@@ -173,73 +173,49 @@ end
 
 -- Handle rendering -----------------------------------------------------------
 
-local function close_button(p)
-  if p.btn.win and api.nvim_win_is_valid(p.btn.win) then
-    pcall(api.nvim_win_close, p.btn.win, true)
-  end
-  p.btn.win, p.btn.buf, p.btn.sig = nil, nil, nil
+local btn_pool = require('baseline.overlay').new('sidebar')
+
+local function close_button(which)
+  btn_pool:release(which)
 end
 
--- Fill `buf` with the handle glyphs. Vertical handles (the tree column) are a
--- 1-col × 3-row strip: a heart above and below the arrow, blending into the
--- banner's heart separator. Horizontal handles (the terminal) are a 1-row × 3-col
--- strip. The arrow cell is highlighted SidebarToggle either way.
-local function set_lines(buf, orient, heart, glyph)
-  if orient == 'v' then
-    api.nvim_buf_set_lines(buf, 0, -1, false, { heart, glyph, heart })
-    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    pcall(api.nvim_buf_set_extmark, buf, ns, 1, 0, { end_col = #glyph, hl_group = 'SidebarToggle' })
-  else
-    api.nvim_buf_set_lines(buf, 0, -1, false, { heart .. glyph .. heart })
-    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    pcall(api.nvim_buf_set_extmark, buf, ns, 0, #heart, { end_col = #heart + #glyph, hl_group = 'SidebarToggle' })
-  end
-end
-
--- Position/repaint panel `p`'s handle at editor cell (row,col) with the given
--- orientation and arrow. A no-op when its signature is unchanged, so the
--- frameclock can call it every frame cheaply. Refreshes p.rect for the router.
-local function place_button(p, row, col, orient, glyph)
+-- Position/repaint panel `which`'s handle at editor cell (row,col). Vertical
+-- handles (the tree column) are a 1-col × 3-row strip: a heart above and below
+-- the arrow, blending into the banner's heart separator. Horizontal handles
+-- (the terminal) are a 1-row × 3-col strip. The arrow cell is highlighted
+-- SidebarToggle either way. The pool signature-gates the repaint, so the
+-- frameclock can call this every frame cheaply. Refreshes p.rect for the
+-- click router; the floats themselves are not focusable (clicks go through
+-- the panetabs router / M.click).
+local function place_button(which, row, col, orient, glyph)
+  local p = panels[which]
   if row < 0 or col < 0 or row >= vim.o.lines or col >= vim.o.columns then
-    close_button(p)
+    close_button(which)
     p.rect = nil
     return
   end
   local w = orient == 'v' and 1 or 3
   local h = orient == 'v' and 3 or 1
-  local heart = require('baseline.banners').config.heart
-  local sig = table.concat({ row, col, orient, glyph }, ':')
+  local heart = theme.glyphs.heart
   p.rect = { row = row, col = col, width = w, height = h }
-
-  if p.btn.win and api.nvim_win_is_valid(p.btn.win) then
-    if p.btn.sig == sig then
-      return
-    end
-    pcall(api.nvim_win_set_config, p.btn.win, { relative = 'editor', row = row, col = col, width = w, height = h })
-    set_lines(p.btn.buf, orient, heart, glyph)
-    p.btn.sig = sig
-    return
+  local lines, marks
+  if orient == 'v' then
+    lines = { heart, glyph, heart }
+    marks = { { 1, 0, #glyph, 'SidebarToggle' } }
+  else
+    lines = { heart .. glyph .. heart }
+    marks = { { 0, #heart, #heart + #glyph, 'SidebarToggle' } }
   end
-
-  close_button(p)
-  local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = 'wipe'
-  set_lines(buf, orient, heart, glyph)
-  local ok, win = pcall(api.nvim_open_win, buf, false, {
-    relative = 'editor',
+  btn_pool:claim(which, {
     row = row,
     col = col,
     width = w,
     height = h,
-    focusable = false, -- clicks go through the panetabs router (M.click), not here
-    zindex = 60, -- above the banner separators (36) and tab tops (35)
-    style = 'minimal',
-    noautocmd = true, -- creating the float must not retrigger layout redraws
+    zindex = theme.Z.handle, -- above the banner separators and tab tops
+    lines = lines,
+    marks = marks,
+    winhl = 'Normal:BannerVSep,NormalNC:BannerVSep',
   })
-  if ok then
-    vim.wo[win].winhighlight = 'Normal:BannerVSep,NormalNC:BannerVSep'
-    p.btn = { win = win, buf = buf, sig = sig }
-  end
 end
 
 -- Repaint both handles from the current layout.
@@ -253,7 +229,7 @@ local function paint_buttons()
     local col = math.max(0, c.left - overhead)
     local cy = math.floor((c.top + c.bottom) / 2)
     local row = math.max(c.top, math.min(cy - 1, c.bottom - 3))
-    place_button(panels.tree, row, col, 'v', panels.tree.collapsed and M.config.tree_open or M.config.tree_close)
+    place_button('tree', row, col, 'v', panels.tree.collapsed and theme.glyphs.tree_open or theme.glyphs.tree_close)
   elseif panels.tree.collapsed then
     -- Fully collapsed (windows closed): the column is gone, so anchor the handle to
     -- the single separator now left of the code view.
@@ -264,13 +240,13 @@ local function paint_buttons()
       local cy = pos[1] + math.floor(h / 2)
       local col = math.max(0, pos[2] - overhead)
       local row = math.max(pos[1], math.min(cy - 1, pos[1] + h - 3))
-      place_button(panels.tree, row, col, 'v', M.config.tree_open)
+      place_button('tree', row, col, 'v', theme.glyphs.tree_open)
     else
-      close_button(panels.tree)
+      close_button('tree')
       panels.tree.rect = nil
     end
   else
-    close_button(panels.tree)
+    close_button('tree')
     panels.tree.rect = nil
   end
 
@@ -281,7 +257,7 @@ local function paint_buttons()
     -- row the expand handle uses once the terminal is collapsed, so toggling
     -- never moves the button.
     local col = math.max(0, b.left + math.floor(b.width / 2) - 1)
-    place_button(panels.bottom, brow, col, 'h', panels.bottom.collapsed and M.config.bottom_open or M.config.bottom_close)
+    place_button('bottom', brow, col, 'h', panels.bottom.collapsed and theme.glyphs.bottom_open or theme.glyphs.bottom_close)
   elseif panels.bottom.collapsed then
     -- Terminal closed: drop the expand handle onto the statusline row (the very
     -- bottom), centred on the code column (where the terminal re-splits), so it
@@ -290,13 +266,13 @@ local function paint_buttons()
     if cw then
       local pos = api.nvim_win_get_position(cw)
       local col = math.max(0, pos[2] + math.floor(api.nvim_win_get_width(cw) / 2) - 1)
-      place_button(panels.bottom, brow, col, 'h', M.config.bottom_open)
+      place_button('bottom', brow, col, 'h', theme.glyphs.bottom_open)
     else
-      close_button(panels.bottom)
+      close_button('bottom')
       panels.bottom.rect = nil
     end
   else
-    close_button(panels.bottom)
+    close_button('bottom')
     panels.bottom.rect = nil
   end
 end
@@ -364,7 +340,6 @@ local function toggle_tree()
     return
   end
   local portrait = require('baseline.portrait')
-  local layout = require('baseline.layout')
   if not p.collapsed then
     local c = column()
     if not c then
@@ -379,7 +354,7 @@ local function toggle_tree()
       if sq then pcall(api.nvim_win_close, sq, true) end
       if tr then pcall(api.nvim_win_close, tr, true) end
       p.collapsed = true
-      layout.set_tree_collapsed(true)
+      layout_hooks.set_tree_collapsed(true)
       sync_winmin()
       frameclock.request('sidebar')
     end)
@@ -388,7 +363,7 @@ local function toggle_tree()
     if not code then
       return
     end
-    layout.set_tree_collapsed(false)
+    layout_hooks.set_tree_collapsed(false)
     -- Recreate the column to the LEFT of the code view, rebuild the head + tree.
     api.nvim_set_current_win(code)
     vim.cmd('leftabove vsplit')
@@ -409,7 +384,7 @@ local function toggle_tree()
     -- flash a huge head). Squeeze the column to 0 first, THEN reveal: the head
     -- appears at the sweep's starting size and grows with it.
     portrait.rebuild_column(container)
-    layout.set_treecol(portrait.tree_win())
+    layout_hooks.set_treecol(portrait.tree_win())
     api.nvim_set_current_win(code)
     relax_winmin()
     pcall(api.nvim_win_set_width, portrait.tree_win() or container, 0)
@@ -451,7 +426,6 @@ local function toggle_bottom()
   if p.anim.active then
     return
   end
-  local layout = require('baseline.layout')
   if not p.collapsed then
     local b = bottom_pane()
     if not b then
@@ -473,7 +447,7 @@ local function toggle_bottom()
         pcall(api.nvim_win_close, win, false) -- window gone; buffer/job stay
       end
       p.collapsed = true
-      layout.set_bottom_collapsed(true)
+      layout_hooks.set_bottom_collapsed(true)
       sync_winmin()
       frameclock.request('sidebar')
     end)
@@ -482,14 +456,14 @@ local function toggle_bottom()
     if not code or not (p.buf and api.nvim_buf_is_valid(p.buf)) then
       return
     end
-    layout.set_bottom_collapsed(false)
+    layout_hooks.set_bottom_collapsed(false)
     -- Split the terminal back off below the code view, re-show the buffer.
     api.nvim_set_current_win(code)
     vim.cmd('belowright split')
     local nterm = api.nvim_get_current_win()
     pcall(api.nvim_win_set_buf, nterm, p.buf)
     pcall(api.nvim_set_option_value, 'winfixheight', true, { win = nterm })
-    layout.set_bottom(nterm)
+    layout_hooks.set_bottom(nterm)
     terminal_tabs(nterm, false) -- restore tabs before the sweep
     -- Squeeze to 0 before the first redraw, then ease open.
     api.nvim_set_current_win(code)
@@ -519,7 +493,6 @@ function M.collapse(which, saved_size)
   if not p or p.collapsed or p.anim.active then
     return
   end
-  local layout = require('baseline.layout')
   if which == 'tree' then
     local c = column()
     if not c then
@@ -533,7 +506,7 @@ function M.collapse(which, saved_size)
     if sq then pcall(api.nvim_win_close, sq, true) end
     if tr then pcall(api.nvim_win_close, tr, true) end
     p.collapsed = true
-    layout.set_tree_collapsed(true)
+    layout_hooks.set_tree_collapsed(true)
   else
     local b = bottom_pane()
     if not b then
@@ -545,7 +518,7 @@ function M.collapse(which, saved_size)
     terminal_tabs(b.win, true)
     pcall(api.nvim_win_close, b.win, false) -- window gone; buffer/job stay
     p.collapsed = true
-    layout.set_bottom_collapsed(true)
+    layout_hooks.set_bottom_collapsed(true)
   end
   sync_winmin()
   frameclock.request('sidebar')
@@ -553,6 +526,7 @@ end
 
 -- Hit test a click (getmousepos result) against both handles. On a hit, schedule
 -- the matching toggle and return true so the router swallows the click.
+-- Registered as a click region on baseline.panetabs' router in M.setup.
 function M.click(mp)
   for key, p in pairs(panels) do
     local r = p.rect
@@ -574,11 +548,18 @@ end
 -- Setup ----------------------------------------------------------------------
 
 local function apply_hl()
-  api.nvim_set_hl(0, 'SidebarToggle', { fg = M.config.icon_fg, bg = 'NONE', bold = true })
+  api.nvim_set_hl(0, 'SidebarToggle', { fg = theme.palette.gold, bg = 'NONE', bold = true })
 end
 
 function M.setup()
   apply_hl()
+  -- Theme swap: the handle buffers bake the heart/arrow glyphs in and their
+  -- signatures wouldn't notice; close them so the next frame rebuilds.
+  theme.on_change('sidebar', function()
+    apply_hl()
+    btn_pool:reset()
+    frameclock.request('sidebar')
+  end)
   -- Remember the session's window-minimums so sync_winmin can restore them once
   -- both panels are open again (we drop them to 0 only while collapsed).
   saved_winmin.w = vim.o.winminwidth
@@ -586,6 +567,10 @@ function M.setup()
   frameclock.register('sidebar', function()
     pcall(paint_buttons)
   end)
+
+  -- The handles hit-test by raw screen coordinate (they sit on separator
+  -- columns, not inside a window), so they go first on the click router.
+  require('baseline.panetabs').register_click_region('sidebar', 10, M.click)
 
   local group = api.nvim_create_augroup('SidebarToggle', { clear = true })
   api.nvim_create_autocmd('ColorScheme', {

@@ -1,4 +1,5 @@
 require('baseline.base')
+require('baseline.theme').setup()
 require('baseline.highlights')
 require('baseline.maps')
 require('baseline.platform')

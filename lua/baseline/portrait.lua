@@ -246,314 +246,35 @@ end
 
 -- kitty graphics -----------------------------------------------------------
 --
--- We speak the kitty graphics protocol directly, reusing image.nvim's escape
--- helpers (and its SSH tty patch) for the chunked transmit and the display escape.
--- The sheet is transmitted ONCE (f=100, the raw PNG -- no magick) and the terminal
--- crops + scales a cell out of it at DISPLAY time, so transmits are size-independent
--- and the interactive path is display-only: it can never block on a transmit.
+-- All protocol mechanics -- detection, the persistent non-blocking escape
+-- writer, chunked transmit, place/remove escapes, occlusion helpers -- live in
+-- baseline.kitty (shared with baseline.splash_images). This file keeps only
+-- the head engine: which pose to show, into which box, when. The sheet is
+-- transmitted ONCE and the terminal crops + scales a cell out of it at
+-- DISPLAY time, so transmits are size-independent and the interactive path is
+-- display-only: it can never block on a transmit.
 
-local kitty = nil -- { ok, helpers, codes, tty, ssh } -- loaded once, lazily
+local kitty = require('baseline.kitty')
+local theme = require('baseline.theme')
 
-local function kitty_load()
-  if kitty then
-    return kitty.ok
-  end
-  kitty = { ok = false }
-  pcall(require, 'image') -- trigger image.nvim's lazy-load so its SSH get_tty patch installs
-  local ok1, helpers = pcall(require, 'image/backends/kitty/helpers')
-  local ok2, codes = pcall(require, 'image/backends/kitty/codes')
-  if not (ok1 and ok2) then
-    return false
-  end
-  local oku, utils = pcall(require, 'image/utils')
-  kitty.helpers = helpers
-  kitty.codes = codes
-  kitty.utils = oku and utils or nil -- kept for the tmux pane offset in kitty_show
-  kitty.tty = (oku and utils.term and utils.term.get_tty) and utils.term.get_tty() or nil
-  kitty.ssh = (vim.env.SSH_CLIENT ~= nil) or (vim.env.SSH_TTY ~= nil)
-  kitty.ok = true
-  return true
-end
-
--- graphics writer ------------------------------------------------------------
---
--- Every DISPLAY escape goes through one persistent, NON-BLOCKING writer.
--- image.nvim's helpers.write is wrong for the interactive path on two counts:
--- over SSH it re-opens and closes the tty file around EVERY escape (three
--- syscalls of pure overhead per frame), and the write itself BLOCKS -- during a
--- resize the pty is already saturated by Neovim's own full-screen redraws, so
--- each head repaint stalled the main loop until the SSH link drained. That
--- stall, at up to 60 escapes/sec, was why resizing felt dramatically smoother
--- in terminals without kitty graphics (state.ready=false -> zero escapes).
---
--- So: open the terminal once, wrap it in a libuv handle, and keep AT MOST ONE
--- escape in flight per placement. A new frame for a placement that already has
--- one queued just replaces it (latest wins), and the next write starts when the
--- previous one completes -- the paint rate self-clocks to whatever the terminal
--- actually drains, and congestion drops intermediate poses instead of blocking
--- or queueing them.
-
-local out = {
-  handle = nil, -- uv tty handle; false = unavailable (fall back to helpers.write)
-  busy = false, -- a write is in flight
-  pending = {}, -- placement id -> latest escape, coalesced while busy
-}
-
-local function writer_open()
-  -- Over SSH prefer the tty image.nvim resolved; /dev/tty covers the local case
-  -- without double-wrapping fd 1 (image.nvim already owns a uv handle on it).
-  local paths = {}
-  if kitty.ssh and kitty.tty then
-    paths[#paths + 1] = kitty.tty
-  end
-  paths[#paths + 1] = '/dev/tty'
-  for _, p in ipairs(paths) do
-    local fd = uv.fs_open(p, 'w', 438)
-    if fd then
-      local ok, h = pcall(uv.new_tty, fd, false)
-      if ok and h then
-        return h
-      end
-      pcall(uv.fs_close, fd)
-    end
-  end
-  local ok, h = pcall(uv.new_tty, 1, false)
-  return (ok and h) and h or false
-end
-
-local pump
-pump = function()
-  if out.busy or not out.handle then
-    return
-  end
-  local key, seq = next(out.pending)
-  if not key then
-    return
-  end
-  out.pending[key] = nil
-  out.busy = true
-  local ok = pcall(out.handle.write, out.handle, seq, function(err)
-    out.busy = false
-    if err then
-      out.handle = false -- writer broke (e.g. EPIPE); fall back from now on
-      return
-    end
-    pump()
-  end)
-  if not ok then
-    out.busy = false
-    out.handle = false
-  end
-end
-
--- Queue one display escape under `key` (the placement id), newest-wins.
-local function write_frame(key, seq)
-  if out.handle == nil then
-    out.handle = writer_open()
-  end
-  if not out.handle then
-    pcall(kitty.helpers.write, seq, kitty.ssh and kitty.tty or nil, true)
-    return
-  end
-  if kitty.utils and kitty.utils.tmux and kitty.utils.tmux.is_tmux then
-    seq = kitty.utils.tmux.escape(seq) -- helpers.write would do this; we bypass it
-  end
-  out.pending[key] = seq
-  pump()
-end
-
--- Read a PNG's pixel dimensions straight from its IHDR (bytes 17-24, big-endian),
--- so we can derive the per-pose cell size from the sheet without spawning magick.
-local function png_size(path)
-  local fd = io.open(path, 'rb')
-  if not fd then
-    return nil
-  end
-  local hdr = fd:read(24)
-  fd:close()
-  if not hdr or #hdr < 24 then
-    return nil
-  end
-  local function be(s)
-    local n = 0
-    for i = 1, #s do
-      n = n * 256 + s:byte(i)
-    end
-    return n
-  end
-  return be(hdr:sub(17, 20)), be(hdr:sub(21, 24))
-end
-
-local KITTY_CHUNK = 4096 -- raw base64 bytes per transmit chunk (matches image.nvim)
-
--- Send a PNG to the terminal under `image_id` exactly once and return ok. Size-
--- independent (the terminal scales at display time), so this never repeats on resize.
--- Over SSH we ship the file bytes (direct); locally we hand over the path (file).
---
--- We build the chunked transmit by hand instead of calling image.nvim's
--- write_graphics because that helper does uv.sleep(1) BETWEEN every 4 KB chunk,
--- which for a multi-megabyte sheet would freeze the UI for ~a second. The kitty
--- protocol forbids interleaving other graphics commands mid-transmit, so the chunks
--- stay consecutive -- we just drop the artificial per-chunk sleeps.
---
--- NB: do NOT paint anything (splash repaint, redraw, etc.) between the chunks below.
--- The chunks stream to the terminal fd via the kitty libuv tty handle, and a Neovim
--- UI flush writes to that SAME fd through a different, unsynchronised path -- forcing
--- one mid-loop splices Neovim's bytes into the middle of the in-flight PNG, so it
--- fails to decode and the image vanishes (intermittently, since it's timing-
--- dependent). A previous progress hook here did exactly that; keep this a pure write.
-local function kitty_transmit(image_id, path)
-  if not kitty_load() then
-    return false
-  end
-  if vim.fn.filereadable(path) == 0 then
-    return false
-  end
-  local c = kitty.codes.control
-  -- Over SSH the terminal can't read our filesystem, so we ship the PNG bytes
-  -- (direct); locally we hand it the path and let it read the file itself.
-  -- Native Windows also ships bytes: it's the exact pipeline the SSH sessions
-  -- already prove out, whereas the file medium would be the one leg only
-  -- Windows exercises (ConPTY + path-shape quirks, for zero upside -- the
-  -- transmit happens once).
-  local direct = kitty.ssh or vim.fn.has('win32') == 1
-  local medium = direct and c.transmit_medium.direct or c.transmit_medium.file
-  local payload
-  if direct then
-    local fd = io.open(path, 'rb')
-    if not fd then
-      return false
-    end
-    payload = fd:read('*all')
-    fd:close()
-  else
-    payload = path -- file medium: the terminal opens this path
-  end
-  -- kitty wants URL-safe base64 (image.nvim maps '-' -> '/' for the same reason).
-  payload = vim.base64.encode(payload):gsub('%-', '/')
-  -- The blocking, main-loop-owning writes below are deliberate (see NB above:
-  -- while this loop holds the main thread Neovim cannot splice its own UI bytes
-  -- between chunks). But open the tty ONCE for the whole transmit -- helpers.write
-  -- re-opens and closes it around every 4 KB chunk, which for this sheet over SSH
-  -- was ~750 open/write/close syscall triples. Coalesced display frames still
-  -- queued are dropped first so their bytes can't land inside the PNG.
-  out.pending = {}
-  local sink = (kitty.ssh and kitty.tty) and io.open(kitty.tty, 'w') or nil
-  if sink then
-    sink:setvbuf('full', 65536) -- fewer, bigger writes; close() flushes the tail
-  end
-  local is_tmux = kitty.utils and kitty.utils.tmux and kitty.utils.tmux.is_tmux
-  local first = true
-  for i = 1, #payload, KITTY_CHUNK do
-    local piece = payload:sub(i, i + KITTY_CHUNK - 1):gsub('%s', '')
-    local more = (i + KITTY_CHUNK <= #payload) and 1 or 0
-    local control
-    if first then
-      -- f=100 raw PNG (no magick, ~1/7th the bytes of RGBA); q=2 silences the ack.
-      control = string.format(
-        'a=%s,i=%d,f=%d,t=%s,q=2,m=%d',
-        c.action.transmit,
-        image_id,
-        c.transmit_format.png,
-        medium,
-        more
-      )
-      first = false
-    else
-      control = 'm=' .. more -- continuation chunks carry only the more-data flag
-    end
-    local seq = '\27_G' .. control .. ';' .. piece .. '\27\\'
-    if sink then
-      sink:write(is_tmux and kitty.utils.tmux.escape(seq) or seq)
-    else
-      pcall(kitty.helpers.write, seq, nil, true) -- local: image.nvim's resident uv stdout
-    end
-  end
-  if sink then
-    sink:close()
-  end
-  return true
-end
-
--- Transmit the portrait sheet once and record the per-pose cell size from its PNG
--- dimensions (so we can crop a cell without spawning magick). The byte transmit is
--- kitty_transmit; here we just add the sheet-specific bookkeeping.
+-- Transmit the portrait sheet once (baseline.kitty) and record the per-pose
+-- cell size from its PNG dimensions (so we can crop a cell without spawning
+-- magick).
 local function transmit_sheet()
   if state.transmitted then
     return true
   end
   local path = M.config.sheet
-  local sw, sh = png_size(path)
+  local sw, sh = kitty.png_size(path)
   if not sw or not sh then
     return false
   end
   state.cell = { math.floor(sw / M.config.yaw_steps), math.floor(sh / M.config.pitch_steps) }
-  if not kitty_transmit(M.config.image_id, path) then
+  if not kitty.transmit(M.config.image_id, path) then
     return false
   end
   state.transmitted = true
   return true
-end
-
--- Place a crop of `image_id` into a screen-cell box, replacing any prior placement
--- with `placement_id` in place. src = {x,y,w,h} source pixels (nil = the whole
--- image); dst = {col,row,cols,rows} in 0-based editor cells; zindex follows kitty's
--- convention (negative => below text, >= 0 => above it).
---
--- We build the framed display escape by hand instead of calling image.nvim's
--- write_graphics_at because that helper parks the cursor with CSI s / CSI u
--- (\x1b[s, \x1b[u). Those SCO save/restore sequences don't round-trip on some
--- terminals (notably WezTerm on Windows): the cursor is left sitting over the pane,
--- so the kitty placement re-anchors a row lower on every move and the head WALKS
--- OFF THE BOTTOM. The unambiguous DEC pair ESC 7 / ESC 8 (DECSC/DECRC) restores
--- correctly everywhere. Still one synchronized (DEC 2026) frame, so the swap is gapless.
-function M.kitty_place(image_id, placement_id, src, dst, zindex)
-  if not state.ready or not kitty_load() then
-    return
-  end
-  local c = kitty.codes.control
-  -- screen cursor is 1-based; dst rows come from window positions, which are
-  -- 0-based screen cells (tabline row included), so +1 converts to screen cells.
-  local x, y = dst.col + 1, dst.row + 1
-  -- Inside tmux the graphics cursor is pane-relative; shift to absolute screen cells.
-  if kitty.utils and kitty.utils.tmux and kitty.utils.tmux.is_tmux then
-    local p = kitty.utils.tmux.get_pane_position()
-    x, y = x + p.left, y + p.top
-  end
-  local keys = {
-    c.keys.action .. '=' .. c.action.display,
-    c.keys.image_id .. '=' .. image_id,
-    c.keys.placement_id .. '=' .. placement_id,
-  }
-  if src then
-    keys[#keys + 1] = c.keys.display_x .. '=' .. src.x -- source crop: left edge
-    keys[#keys + 1] = c.keys.display_y .. '=' .. src.y -- source crop: top edge
-    keys[#keys + 1] = c.keys.display_width .. '=' .. src.w -- source crop width
-    keys[#keys + 1] = c.keys.display_height .. '=' .. src.h -- source crop height
-  end
-  keys[#keys + 1] = c.keys.display_columns .. '=' .. dst.cols -- scale into this cell box
-  keys[#keys + 1] = c.keys.display_rows .. '=' .. dst.rows
-  keys[#keys + 1] = c.keys.display_zindex .. '=' .. (zindex or 0)
-  keys[#keys + 1] = c.keys.display_cursor_policy .. '=' .. c.display_cursor_policy.do_not_move
-  keys[#keys + 1] = c.keys.quiet .. '=2'
-  local ESC = '\27'
-  local seq = ESC .. '[?2026h' .. ESC .. '7' -- sync on, DEC save cursor
-    .. ESC .. '[' .. y .. ';' .. x .. 'H' -- park over the box (absolute, 1-based)
-    .. ESC .. '_G' .. table.concat(keys, ',') .. ESC .. '\\' -- the display escape
-    .. ESC .. '8' .. ESC .. '[?2026l' -- DEC restore cursor, sync off
-  write_frame(placement_id, seq) -- non-blocking; a still-queued older frame for this placement is dropped
-end
-
--- Delete a single placement (d=i keeps the image data resident; uppercase would free
--- it), so one head can be dropped without re-transmitting the sheet.
-function M.kitty_remove(image_id, placement_id)
-  if not (kitty and kitty.ok) then
-    return
-  end
-  local seq = '\27_Ga=d,d=i,i=' .. image_id .. ',p=' .. placement_id .. ',q=2\27\\'
-  -- Same writer key as kitty_place: the delete REPLACES any still-queued frame
-  -- for this placement, so a coalesced stale pose can't repaint a removed head.
-  write_frame(placement_id, seq)
 end
 
 -- The file-tree window sandwiched between the two portrait heads, or nil if the
@@ -570,72 +291,10 @@ end
 -- images are composited by the TERMINAL, and this config strips backgrounds
 -- everywhere (transparent.nvim, NormalFloat bg=none), so a float's blank cells
 -- are glass in front of an image at z -1 -- the head bleeds straight through a
--- Telescope popup. Neither can the protocol's "under non-default backgrounds"
--- deep-z rule help: transparent floats ARE default-background. So the clipping
--- is done HERE: each head is drawn as the pane box MINUS every overlapping
--- float, one cropped placement per visible rect -- floats carve sections out of
--- the portrait exactly the way they cover text windows.
-
--- A float's border row/column lives OUTSIDE its reported position/size; pad so
--- the head doesn't peek out from behind the border glyphs (their cell
--- backgrounds are transparent here too, only the strokes would cover it).
-local OCC_PAD = 1
-
--- Screen rects ({row,col,width,height}) of every float that should clip the
--- head. Floats BELOW zindex 50 are ignored: this config's own chrome is floats
--- (banners' edge frame at 30/36, panetabs' top row at 35) hugging the very
--- edges the portrait sits on, and counting them would clip the head
--- permanently. banners.lua deliberately keeps chrome below "typical plugin
--- floats" (50 is Neovim's float default, what telescope/noice use), so that
--- boundary already separates decoration from real popups.
-local function occluder_rects()
-  local rects = {}
-  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
-    local cfg = api.nvim_win_get_config(w)
-    if cfg.relative ~= '' and not cfg.hide and (cfg.zindex or 50) >= 50 then
-      local pos = api.nvim_win_get_position(w)
-      rects[#rects + 1] = {
-        row = pos[1] - OCC_PAD,
-        col = pos[2] - OCC_PAD,
-        width = api.nvim_win_get_width(w) + 2 * OCC_PAD,
-        height = api.nvim_win_get_height(w) + 2 * OCC_PAD,
-      }
-    end
-  end
-  return rects
-end
-
--- Subtract every occluder from box `g`: the visible remainder as a list of
--- disjoint rects (possibly empty). Classic rectangle splitting -- each occluder
--- carves every rect it touches into up to 4 strips (above/below/left/right).
-local function visible_rects(g, occs)
-  local rects = { { row = g.row, col = g.col, width = g.width, height = g.height } }
-  for _, o in ipairs(occs) do
-    local out = {}
-    for _, r in ipairs(rects) do
-      local top, bot = math.max(o.row, r.row), math.min(o.row + o.height, r.row + r.height)
-      local left, right = math.max(o.col, r.col), math.min(o.col + o.width, r.col + r.width)
-      if top >= bot or left >= right then
-        out[#out + 1] = r -- no overlap: keep whole
-      else
-        if top > r.row then
-          out[#out + 1] = { row = r.row, col = r.col, width = r.width, height = top - r.row }
-        end
-        if bot < r.row + r.height then
-          out[#out + 1] = { row = bot, col = r.col, width = r.width, height = r.row + r.height - bot }
-        end
-        if left > r.col then
-          out[#out + 1] = { row = top, col = r.col, width = left - r.col, height = bot - top }
-        end
-        if right < r.col + r.width then
-          out[#out + 1] = { row = top, col = right, width = r.col + r.width - right, height = bot - top }
-        end
-      end
-    end
-    rects = out
-  end
-  return rects
-end
+-- Telescope popup. So each head is drawn as the pane box MINUS every
+-- overlapping float at/above theme.Z.plugin (baseline.kitty's occlusion
+-- helpers; chrome floats below that boundary hug the very edges the portrait
+-- sits on and must not clip it), one cropped placement per visible rect.
 
 -- Show pose (yi,pi) on `pane`: crop its cell out of the sheet and scale it into
 -- the pane's box -- or, when floats overlap the pane, into each visible rect of
@@ -653,7 +312,7 @@ local function kitty_show(pane, yi, pi)
     pane.sgeo = g -- cache back; this runs per pose change
   end
   local cw, ch = state.cell[1], state.cell[2]
-  local rects = visible_rects(g, occluder_rects())
+  local rects = kitty.visible_rects(g, kitty.occluders(theme.Z.plugin))
   local n = 0
   for _, r in ipairs(rects) do
     if n >= SLICE_STRIDE - 1 then
@@ -673,7 +332,7 @@ local function kitty_show(pane, yi, pi)
       local x1 = math.floor((r.col + r.width - g.col) / g.width * cw)
       local y0 = math.floor((r.row - g.row) / g.height * ch)
       local y1 = math.floor((r.row + r.height - g.row) / g.height * ch)
-      M.kitty_place(
+      kitty.place(
         M.config.image_id,
         pane.placement_id * SLICE_STRIDE + n,
         { x = yi * cw + x0, y = pi * ch + y0, w = math.max(1, x1 - x0), h = math.max(1, y1 - y0) },
@@ -685,7 +344,7 @@ local function kitty_show(pane, yi, pi)
   -- A fully covered pane leaves n = 0: every slice below gets deleted and the
   -- head is simply gone until a float event re-clips it back in.
   for k = n + 1, pane.slices or 0 do
-    M.kitty_remove(M.config.image_id, pane.placement_id * SLICE_STRIDE + k)
+    kitty.remove(M.config.image_id, pane.placement_id * SLICE_STRIDE + k)
   end
   pane.slices = n
 end
@@ -694,10 +353,7 @@ end
 -- drops both panes' placements too). Used on teardown / atlas rebuild -- NOT on
 -- resize, since transmits are size-free.
 local function kitty_clear()
-  if kitty and kitty.ok then
-    out.pending = {} -- drop coalesced frames: they'd repaint heads we just deleted
-    pcall(kitty.helpers.write_graphics, { action = kitty.codes.control.action.delete, display_delete = 'A', quiet = 2 })
-  end
+  kitty.delete_all() -- also drops coalesced frames that would repaint deleted heads
   state.transmitted = false
   for _, pane in ipairs(state.panes) do
     pane.pose = nil
@@ -736,7 +392,7 @@ function M.set_hidden(hidden)
       -- see kitty_show), not under the bare placement id -- delete each slice, or
       -- the terminal keeps compositing the head over the collapsed column.
       for k = 1, pane.slices or 0 do
-        M.kitty_remove(M.config.image_id, pane.placement_id * SLICE_STRIDE + k)
+        kitty.remove(M.config.image_id, pane.placement_id * SLICE_STRIDE + k)
       end
       pane.slices = 0
     elseif pane.pose then
@@ -785,11 +441,7 @@ function M.check_occlusion()
   if not (state.ready and state.reveal) then
     return
   end
-  local parts = {}
-  for _, o in ipairs(occluder_rects()) do
-    parts[#parts + 1] = o.row .. ':' .. o.col .. ':' .. o.width .. ':' .. o.height
-  end
-  local sig = table.concat(parts, '|')
+  local sig = kitty.occlusion_sig(theme.Z.plugin)
   if sig == state.occ_sig then
     return
   end
@@ -1028,73 +680,6 @@ local function enforce_column()
   end
 end
 
--- kitty-protocol detection --------------------------------------------------
-
--- Fast path: terminals that advertise the kitty graphics protocol via env. TERM
--- is forwarded over SSH, so kitty/Ghostty are caught even remotely; WezTerm often
--- isn't (generic TERM) and relies on the probe below.
-local function env_kitty()
-  local e = vim.env
-  local term = (e.TERM or ''):lower()
-  if term:find('kitty') or term:find('ghostty') then
-    return true
-  end
-  local tp = (e.TERM_PROGRAM or ''):lower()
-  if tp == 'ghostty' or tp == 'wezterm' then
-    return true
-  end
-  return e.KITTY_WINDOW_ID ~= nil or e.GHOSTTY_RESOURCES_DIR ~= nil or e.WEZTERM_PANE ~= nil
-end
-
--- General path: ask the terminal. Send a kitty graphics *query* (a=q); only a
--- kitty-capable terminal answers with an APC '...;OK...' response, which Neovim
--- surfaces via TermResponse. Others ignore the unknown APC, so we time out. This
--- works over SSH (the real terminal is queried) and never disturbs the display.
-local function probe_kitty(cb)
-  local done = false
-  local grp = api.nvim_create_augroup('PortraitKittyProbe', { clear = true })
-  local function finish(ok)
-    if done then
-      return
-    end
-    done = true
-    pcall(api.nvim_del_augroup_by_id, grp)
-    cb(ok)
-  end
-  api.nvim_create_autocmd('TermResponse', {
-    group = grp,
-    callback = function(ev)
-      local seq = (type(ev.data) == 'table' and ev.data.sequence)
-        or (type(ev.data) == 'string' and ev.data)
-        or vim.v.termresponse
-        or ''
-      if type(seq) == 'string' and seq:find('\27_G', 1, true) and seq:find('OK', 1, true) then
-        finish(true)
-      end
-    end,
-  })
-  pcall(function()
-    io.stdout:write('\27_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\27\\')
-    io.stdout:flush()
-  end)
-  vim.defer_fn(function()
-    finish(false)
-  end, 250)
-end
-
--- Resolve whether this terminal can show the portraits: env fast-path, else probe.
-local function detect_kitty(cb)
-  if not kitty_load() then
-    cb(false)
-    return
-  end
-  if env_kitty() then
-    cb(true)
-    return
-  end
-  probe_kitty(cb)
-end
-
 -- wiring -------------------------------------------------------------------
 
 local function setup_autocmds()
@@ -1326,10 +911,9 @@ local function setup_mouse()
     on_mouse() -- cheap: just retarget the heads; the easers bound the render rate
   end, { desc = 'Portrait: follow cursor' })
 
-  -- The portrait's click-to-toggle (live Claude-edit playback) lives in
-  -- baseline.panetabs' left-button router, NOT here: a second global
-  -- <LeftMouse> map would clobber the router (or be clobbered by it,
-  -- whichever setup ran last).
+  -- The portrait's click-to-toggle (live Claude-edit playback) is registered
+  -- as a click region on baseline.panetabs' left-button router (see M.setup),
+  -- NOT mapped here: a second global <LeftMouse> map would clobber the router.
 end
 
 -- Register a square window as a head, keeping the structural pane clean. Returns the
@@ -1348,10 +932,10 @@ end
 -- paint each head's first pose. Detection/transmit are shared, so this runs once for
 -- the whole column regardless of how many heads it holds.
 local function attach_column()
-  api.nvim_set_hl(0, 'Portrait', { bg = 'NONE', fg = require('baseline.banners').config.fg })
+  api.nvim_set_hl(0, 'Portrait', { bg = 'NONE', fg = theme.palette.pink })
   setup_autocmds()
   vim.schedule(function()
-    detect_kitty(function(ok)
+    kitty.detect(function(ok)
       state.ready = ok
       state.active = true
       if ok then
@@ -1380,11 +964,12 @@ function M.setup_center(center)
 
   local sbuf = scratch()
   api.nvim_win_set_buf(top, sbuf)
-  -- Tag as 'portrait' for baseline.banners (skips this pane when drawing the
-  -- left border, since a float over a kitty image drops it) and baseline.maps
-  -- (directional nav around the tree column). add_pane() below blanks this
-  -- pane's own winbar directly -- otherwise the heart-banner winbar would read
-  -- as a separator line above the portrait.
+  -- Tag as 'portrait' for our own border decorator (decorate_border keeps the
+  -- tree-box seam row off this pane, since a float over a kitty image drops
+  -- it), the click-region playback toggle, and baseline.maps (directional nav
+  -- around the tree column). add_pane() below blanks this pane's own winbar
+  -- directly -- otherwise the heart-banner winbar would read as a separator
+  -- line above the portrait.
   vim.bo[sbuf].filetype = 'portrait'
   blank_win(top) -- the head is drawn over this pane, so keep it visually empty
   add_pane(top)
@@ -1472,8 +1057,103 @@ local function reset()
   end
 end
 
+-- border decoration ----------------------------------------------------------
+--
+-- The tree column's frame pieces, registered on baseline.banners' decorator
+-- hook in M.setup (banners itself knows nothing about the portrait or the
+-- tree). Runs once per border redraw with banners' ctx: the window snapshot,
+-- the content_left column, a pooled draw(row,col,w,h,z), and left_edge_from.
+local function decorate_border(ctx)
+  local wins, content_left = ctx.wins, ctx.content_left
+
+  -- Portrait rows in the left column: a float on top of a kitty graphics
+  -- placement makes some terminals (notably WezTerm over SSH) drop the
+  -- image entirely -- the tree-box seam row below must never land on one.
+  local function in_portrait(row)
+    for _, r in ipairs(wins) do
+      if r.left == content_left and r.ft == 'portrait' and row >= r.top and row <= r.top + r.height - 1 then
+        return true
+      end
+    end
+    return false
+  end
+
+  -- File-tree box. The tree sits directly below the portrait in the left
+  -- column and runs down to the heart-filled statusline row (the column is
+  -- full height; the bottom terminal lives in the code column), so there is
+  -- deliberately no bottom heart row: the tree runs straight into the
+  -- statusline. Only the TOP seam (between the portrait and the tree) is
+  -- left open by banners' per-window loop -- add a heart row there so the box
+  -- closes at the top.
+  --
+  -- Draw on the blank inter-window divider row just above the tree (top-1)
+  -- when one exists, so we cover the gap rather than eat a tree line. If the
+  -- portrait abuts the tree with no divider, fall back onto the tree's own top
+  -- row -- never onto a portrait row, where a float would drop the kitty head.
+  -- Span just the tree's own columns: the vertical connector below owns the
+  -- separator column at its right edge, so the heart row must STOP one short
+  -- of it -- the row tiles "♡ " and its blank cell would otherwise land on the
+  -- separator column and overwrite the connector's heart at the corner.
+  --
+  -- The left edge's hearts start at the tree box's top corner (seam row),
+  -- so the portrait squares above it get no left border. Left at the full
+  -- column (row 1, banners' default) when there is no tree to anchor to.
+  for _, r in ipairs(wins) do
+    if r.left == content_left and r.ft == 'NvimTree' then
+      local top_row = in_portrait(r.top - 1) and r.top or r.top - 1
+      if top_row >= 0 then
+        -- Start at column 0 so the row runs from the edge window's own
+        -- heart, across the blank gap column, along the tree's top -- one
+        -- unbroken cap whose left end IS the frame corner.
+        ctx.draw(top_row, 0, content_left + r.width, 1, theme.Z.junction)
+        ctx.left_edge_from = math.max(1, top_row)
+        -- Close the tree box's top-right corner. The tree|code separator is
+        -- otherwise drawn only from the tree's own top row down, so the
+        -- divider row between portrait and tree is left uncovered and the
+        -- heart row above would hit a void at the corner. Draw a vertical
+        -- at the tree's right-edge column spanning just that seam gap (a
+        -- no-op when the portrait abuts the tree with no gap row).
+        ctx.draw(top_row, r.left + r.width, 1, r.top - top_row, theme.Z.junction)
+      end
+      break
+    end
+  end
+end
+
 function M.setup()
   M.config.sheet = M.config.sheet or (vim.fn.stdpath('config') .. '/portrait/atlas/sheet.png')
+
+  -- Theme swap: the Portrait group (set at attach) reads the palette.
+  theme.on_change('portrait', function()
+    api.nvim_set_hl(0, 'Portrait', { bg = 'NONE', fg = theme.palette.pink })
+  end)
+
+  -- The tree box's frame pieces ride banners' border redraw (see
+  -- decorate_border above). Registered unconditionally: it no-ops without an
+  -- NvimTree window in the left column, and the `nvim <file>` side-panel tree
+  -- (no portrait built) gets its heart cap from the same code path.
+  require('baseline.banners').register_border_decorator('portrait', decorate_border)
+
+  -- The portrait pane doubles as a BUTTON: left-clicking it toggles live
+  -- Claude-edit playback (baseline.follow / the statusline's "live:"
+  -- indicator) instead of focusing the pane. Registered on baseline.panetabs'
+  -- global left-button router -- a second global <LeftMouse> map here would
+  -- clobber the router (or be clobbered by it, whichever setup ran last).
+  require('baseline.panetabs').register_click_region('portrait', 20, function(mp)
+    if
+      mp.winid ~= 0
+      and api.nvim_win_is_valid(mp.winid)
+      and vim.bo[api.nvim_win_get_buf(mp.winid)].filetype == 'portrait'
+    then
+      -- Toggle scheduled out of the expr context (expr evaluation runs under
+      -- textlock); consume the click so focus never lands on the portrait.
+      vim.schedule(function()
+        require('baseline.follow').toggle()
+      end)
+      return true
+    end
+    return false
+  end)
   api.nvim_create_user_command('Portrait', function(opts)
     if opts.args == 'rebuild' then
       reset()

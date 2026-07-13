@@ -6,12 +6,15 @@
 --   ~/.config/fastfetch/kitty/placements.lua   -- where each image goes (cells)
 --   ~/.config/fastfetch/kitty/<name>.png        -- the image bytes
 -- and this module transmits each PNG to the terminal once and draws it scaled
--- into a cell box over the splash pane, with a z-index, exactly the way
--- baseline.portrait draws the head sprites. The kitty mechanics here deliberately
--- MIRROR portrait.lua (transmit chunked f=100 PNG; display escape with crop/scale
--- at a parked cursor, DECSC/DECRC + DEC 2026 sync) rather than reaching into it,
--- so portrait stays untouched. If the two ever need to share, lift the common core
--- into a baseline.kitty module then.
+-- into a cell box over the splash pane, with a z-index. All protocol mechanics
+-- (detection, the non-blocking writer, chunked transmit, place/remove, float
+-- occlusion) come from baseline.kitty -- the same core baseline.portrait draws
+-- the head with, so the two can no longer drift apart.
+--
+-- Like the head, each image is drawn as its box MINUS every overlapping float
+-- at/above theme.Z.plugin (transparent floats are glass in front of kitty
+-- images, so a Telescope popup would otherwise show the image through itself),
+-- and re-clipped as floats open/move/close.
 --
 -- SAFE BY CONSTRUCTION: every entry point is wrapped so that a missing placements
 -- file, a non-kitty terminal, image.nvim not being present, or no splash pane all
@@ -21,6 +24,8 @@
 -- pane-tab offset.
 
 local api = vim.api
+local kitty = require('baseline.kitty')
+local theme = require('baseline.theme')
 local M = {}
 
 M.config = {
@@ -30,107 +35,81 @@ M.config = {
   base_image_id = 2000, -- per-image ids start here (portrait owns 1000)
 }
 
--- ---- kitty core (mirrors portrait.lua; see note above) --------------------
-local kitty = nil -- { ok, helpers, codes, tty, ssh }
-local function kitty_load()
-  if kitty then return kitty.ok end
-  kitty = { ok = false }
-  pcall(require, 'image') -- install image.nvim's SSH get_tty patch
-  local ok1, helpers = pcall(require, 'image/backends/kitty/helpers')
-  local ok2, codes = pcall(require, 'image/backends/kitty/codes')
-  if not (ok1 and ok2) then return false end
-  local oku, utils = pcall(require, 'image/utils')
-  kitty.helpers = helpers
-  kitty.codes = codes
-  kitty.utils = oku and utils or nil
-  kitty.tty = (oku and utils.term and utils.term.get_tty) and utils.term.get_tty() or nil
-  kitty.ssh = (vim.env.SSH_CLIENT ~= nil) or (vim.env.SSH_TTY ~= nil)
-  kitty.ok = true
-  return true
-end
+-- file -> { id, w, h }: transmitted once per session; the pixel dims (from the
+-- PNG's IHDR) drive the proportional source crops when a float clips the box.
+local transmitted = {}
 
--- env fast-path detection (same terminals portrait supports)
-local function env_kitty()
-  local e = vim.env
-  local term = (e.TERM or ''):lower()
-  if term:find('kitty') or term:find('ghostty') then return true end
-  local tp = (e.TERM_PROGRAM or ''):lower()
-  if tp == 'ghostty' or tp == 'wezterm' then return true end
-  return e.KITTY_WINDOW_ID ~= nil or e.GHOSTTY_RESOURCES_DIR ~= nil or e.WEZTERM_PANE ~= nil
-end
+-- Occlusion slices per image: placement ids 1..SLICE_STRIDE-1 over the image's
+-- own id (each image has its own id, so no cross-image stride is needed).
+local SLICE_STRIDE = 16
 
-local KITTY_CHUNK = 4096
-local transmitted = {} -- file -> image_id, so each PNG is sent at most once
+-- What's currently on screen: image_id -> { t, box = {row,col,width,height},
+-- z, slices }, so float events can re-clip and :SplashImagesClear can remove.
+local drawn = {}
+local occ_sig = nil
 
--- Transmit a PNG to the terminal once; returns its image id (or nil on failure).
+-- Transmit `file` once under `image_id`; returns its {id, w, h} entry or nil.
 local function transmit(file, image_id)
-  if transmitted[file] then return transmitted[file] end
-  if vim.fn.filereadable(file) == 0 then return nil end
-  local c = kitty.codes.control
-  local medium = kitty.ssh and c.transmit_medium.direct or c.transmit_medium.file
-  local payload
-  if kitty.ssh then
-    local fd = io.open(file, 'rb'); if not fd then return nil end
-    payload = fd:read('*all'); fd:close()
-  else
-    payload = file
+  if transmitted[file] then
+    return transmitted[file]
   end
-  payload = vim.base64.encode(payload):gsub('%-', '/') -- url-safe, like image.nvim
-  local tty = kitty.ssh and kitty.tty or nil
-  -- Pure, uninterrupted write loop (see portrait.lua's transmit_sheet note): do not
-  -- let a Neovim UI flush splice into the middle of the in-flight transmission.
-  local first = true
-  for i = 1, #payload, KITTY_CHUNK do
-    local piece = payload:sub(i, i + KITTY_CHUNK - 1):gsub('%s', '')
-    local more = (i + KITTY_CHUNK <= #payload) and 1 or 0
-    local control
-    if first then
-      control = string.format('a=%s,i=%d,f=%d,t=%s,q=2,m=%d',
-        c.action.transmit, image_id, c.transmit_format.png, medium, more)
-      first = false
-    else
-      control = 'm=' .. more
+  local w, h = kitty.png_size(file)
+  if not w or not h then
+    return nil
+  end
+  if not kitty.transmit(image_id, file) then
+    return nil
+  end
+  transmitted[file] = { id = image_id, w = w, h = h }
+  return transmitted[file]
+end
+
+-- Draw image `t` into cell box `box` (0-based editor cells) at z-index `z`,
+-- clipped around occluding floats: one cropped placement per visible rect,
+-- source-cropped proportionally so the slices tile the image seamlessly.
+-- Deletes stale slices past the new count; returns the count.
+local function place_clipped(t, box, z, prev_slices)
+  local rects = kitty.visible_rects(box, kitty.occluders(theme.Z.plugin))
+  local n = 0
+  for _, r in ipairs(rects) do
+    if n >= SLICE_STRIDE - 1 then
+      break
     end
-    pcall(kitty.helpers.write, '\27_G' .. control .. ';' .. piece .. '\27\\', tty, true)
+    if r.width >= 1 and r.height >= 1 then
+      n = n + 1
+      local x0 = math.floor((r.col - box.col) / box.width * t.w)
+      local x1 = math.floor((r.col + r.width - box.col) / box.width * t.w)
+      local y0 = math.floor((r.row - box.row) / box.height * t.h)
+      local y1 = math.floor((r.row + r.height - box.row) / box.height * t.h)
+      kitty.place(
+        t.id,
+        n,
+        { x = x0, y = y0, w = math.max(1, x1 - x0), h = math.max(1, y1 - y0) },
+        { col = r.col, row = r.row, cols = r.width, rows = r.height },
+        z
+      )
+    end
   end
-  transmitted[file] = image_id
-  return image_id
+  for k = n + 1, prev_slices or 0 do
+    kitty.remove(t.id, k)
+  end
+  return n
 end
 
--- Display image `image_id` scaled into a `cols`x`rows` cell box at screen cell
--- (sx, sy) (1-based), at z-index z. Whole-image source (no crop).
-local function display(image_id, sx, sy, cols, rows, z)
-  local c = kitty.codes.control
-  if kitty.utils and kitty.utils.tmux and kitty.utils.tmux.is_tmux then
-    local p = kitty.utils.tmux.get_pane_position()
-    sx, sy = sx + p.left, sy + p.top
+-- Re-clip every drawn image after a window event, signature-diffed so
+-- steady-state calls send no escapes. Wired to float events in M.setup.
+local function check_occlusion()
+  if not next(drawn) then
+    return
   end
-  local control = table.concat({
-    c.keys.action .. '=' .. c.action.display,
-    c.keys.image_id .. '=' .. image_id,
-    c.keys.placement_id .. '=1',
-    c.keys.display_columns .. '=' .. cols,
-    c.keys.display_rows .. '=' .. rows,
-    c.keys.display_zindex .. '=' .. z,
-    c.keys.display_cursor_policy .. '=' .. c.display_cursor_policy.do_not_move,
-    c.keys.quiet .. '=2',
-  }, ',')
-  local ESC = '\27'
-  local seq = ESC .. '[?2026h' .. ESC .. '7'
-    .. ESC .. '[' .. sy .. ';' .. sx .. 'H'
-    .. ESC .. '_G' .. control .. ESC .. '\\'
-    .. ESC .. '8' .. ESC .. '[?2026l'
-  local tty = kitty.ssh and kitty.tty or nil
-  pcall(kitty.helpers.write, seq, tty, true)
-end
-
--- Free all images this module transmitted (drops their placements too).
-local function clear_all()
-  if not (kitty and kitty.ok) then return end
-  for _, image_id in pairs(transmitted) do
-    pcall(kitty.helpers.write_graphics, { action = kitty.codes.control.action.delete, image_id = image_id, display_delete = 'i', quiet = 2 })
+  local sig = kitty.occlusion_sig(theme.Z.plugin)
+  if sig == occ_sig then
+    return
   end
-  transmitted = {}
+  occ_sig = sig
+  for _, d in pairs(drawn) do
+    d.slices = place_clipped(d.t, d.box, d.z, d.slices)
+  end
 end
 
 -- ---- placements + calibration --------------------------------------------
@@ -183,14 +162,14 @@ end
 
 -- ---- public --------------------------------------------------------------
 function M.available()
-  return kitty_load() and env_kitty()
+  return kitty.supported() and kitty.env_supported()
 end
 
 -- Draw all placements over the splash pane. Returns count drawn, or nil + reason.
 function M.render(opts)
   opts = opts or {}
-  if not kitty_load() then return nil, 'image.nvim/kitty helpers not found' end
-  if not (env_kitty() or opts.force) then return nil, 'no kitty-graphics terminal detected (use :SplashImages! to force)' end
+  if not kitty.supported() then return nil, 'image.nvim/kitty helpers not found' end
+  if not (kitty.env_supported() or opts.force) then return nil, 'no kitty-graphics terminal detected (use :SplashImages! to force)' end
   local data = load_placements()
   if not data then return nil, 'no placements file at ' .. path(M.config.placements) end
   local win = splash_win()
@@ -202,15 +181,27 @@ function M.render(opts)
   local brow = (base.row or 0) + off.row
   local bcol = (base.col or 0) + off.col
   local n = 0
+  occ_sig = nil -- force the next occlusion check to re-derive
   for idx, im in ipairs(data.images or {}) do
     local file = im.file
     if file and not file:match('^/') then file = path(file) end
-    local image_id = M.config.base_image_id + idx
-    if transmit(file, image_id) then
-      -- window top-left is (pos+1) in 1-based screen cells (positions include the tabline row), like portrait
-      local sy = pos[1] + 1 + brow + (im.row or 0)
-      local sx = pos[2] + 1 + bcol + (im.col or 0)
-      display(image_id, sx, sy, im.cols or 10, im.rows or 6, im.z or 1)
+    local t = file and transmit(file, M.config.base_image_id + idx)
+    if t then
+      -- window top-left is (pos) in 0-based editor cells (positions include
+      -- the tabline row); baseline.kitty's place() does the 1-based/tmux shift.
+      local box = {
+        row = pos[1] + brow + (im.row or 0),
+        col = pos[2] + bcol + (im.col or 0),
+        width = im.cols or 10,
+        height = im.rows or 6,
+      }
+      local z = im.z or 1
+      drawn[t.id] = {
+        t = t,
+        box = box,
+        z = z,
+        slices = place_clipped(t, box, z, drawn[t.id] and drawn[t.id].slices),
+      }
       n = n + 1
     end
   end
@@ -218,7 +209,13 @@ function M.render(opts)
 end
 
 function M.clear()
-  clear_all()
+  for id, d in pairs(drawn) do
+    for k = 1, d.slices or 0 do
+      kitty.remove(id, k)
+    end
+  end
+  drawn = {}
+  occ_sig = nil
 end
 
 -- Nudge the calibration offset by (dcol, drow) cells, persist, and redraw.
@@ -247,6 +244,17 @@ function M.setup()
     local dx, dy = a.fargs[1], a.fargs[2]
     M.nudge(tonumber(dx) or 0, tonumber(dy) or 0)
   end, { nargs = '*', desc = 'Nudge splash-image alignment: :SplashImagesNudge <dcol> <drow>' })
+
+  -- Re-clip around floats as they open, move and close (same event set the
+  -- portrait uses; deferred a tick so the float has its final position).
+  -- Free when nothing is drawn: check_occlusion bails on an empty registry.
+  local group = api.nvim_create_augroup('SplashImagesOcclusion', { clear = true })
+  api.nvim_create_autocmd({ 'WinNew', 'WinClosed', 'WinEnter', 'WinResized' }, {
+    group = group,
+    callback = function()
+      vim.schedule(check_occlusion)
+    end,
+  })
 end
 
 return M

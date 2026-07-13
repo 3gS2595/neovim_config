@@ -20,7 +20,7 @@ local api = vim.api
 local M = {}
 
 M.config = {
-  title_fg = '#ff5f87', -- light pink (CSS "lightpink") -- the ASCII art
+  title_fg = require('baseline.theme').palette.pink, -- the ASCII art
   fill_fg = '#ff8fcf', -- loading bar: completed portion
   empty_fg = '#5c3a4a', -- loading bar: remaining portion
   status_fg = '#ffc8dd', -- percentage + "what it's loading" line
@@ -88,7 +88,7 @@ local function current_status()
       return state.steps[key].label .. '…'
     end
   end
-  return 'ready ♡'
+  return 'ready ' .. require('baseline.theme').glyphs.heart
 end
 
 local function set_hl()

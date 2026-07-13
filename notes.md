@@ -30,3 +30,18 @@
 - copy paste confusion
 - 3d seperator or atleast image based
 - replace shortcut
+
+
+- TODO: 
+  - merge windows ps issues, is it possible?
+  - fix cursor animations so  its not confusing 
+  - see if fixing expand tab half jump is avoidable
+  - wezterm start size correct as so claude and code are perfect reading width
+  - add notifications for write to file(why dont i see this)
+  - auto completion?
+  - Big juans
+    - 3d seperators
+    - add feet to portrait beneath nvim 
+      - heels click on prompt completion
+
+  
