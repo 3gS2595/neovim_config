@@ -14,6 +14,8 @@ require('baseline.layout').setup()
 require('baseline.sidebar').setup()
 require('baseline.splash_images').setup()
 require('baseline.scrollguard').setup()
+require('baseline.termselect').setup()
+require('baseline.termpaste').setup()
 
 -- Bootstrap lazy.nvim
 local lazypath = vim.fn.stdpath('data') .. '/lazy/lazy.nvim'

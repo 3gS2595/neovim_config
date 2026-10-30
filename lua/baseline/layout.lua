@@ -201,18 +201,40 @@ local SPLASH_STEPS = {
 -- command into it. We send keystrokes to the shell's channel (rather than
 -- `:terminal {cmd}`, which uses a non-interactive `shell -c` that skips your rc)
 -- so aliases/functions resolve and the shell stays alive after the command.
+local IS_WIN = vim.fn.has('win32') == 1
+
+-- What "pressing Enter" is when typing into a terminal job. PowerShell's line
+-- editor takes a typed LF as "insert a newline" and only submits on CR, so a
+-- '\n'-terminated command just sits at the prompt there.
+local ENTER = IS_WIN and '\r' or '\n'
+
 local function open_terminal(cmd)
   vim.cmd('terminal')
   if cmd then
     local job = vim.b.terminal_job_id
     -- Defer briefly so the shell has initialised and is reading input.
     vim.defer_fn(function()
-      pcall(vim.api.nvim_chan_send, job, cmd .. '\n')
+      pcall(vim.api.nvim_chan_send, job, cmd .. ENTER)
     end, 200)
   end
 end
 
 local FLOWERFETCH = vim.fn.expand('$HOME/.config/fastfetch/flowerfetch.sh')
+
+-- How the splash is measured off-screen, and what is typed into the bottom
+-- terminal to render it / to just clear to the resting prompt. Windows has no
+-- bash to run flowerfetch with (the `bash` on PATH is the WSL launcher, which
+-- without a distro prints an error instead) and its terminal is PowerShell or
+-- cmd, where `command clear` is an error -- so there we measure the native
+-- fastfetch (exactly what the terminal renders) and clear with `cls`, which
+-- both of those shells understand.
+local SPLASH_MEASURE = IS_WIN and { 'fastfetch' } or { 'bash', FLOWERFETCH }
+local SPLASH_RENDER = IS_WIN and { 'cls', 'fastfetch' } or { 'command clear; fastfetch' }
+local SPLASH_CLEAR = IS_WIN and { 'cls' } or { 'command clear' }
+
+-- Bottom terminal rows (before the prompt line) when the splash couldn't be
+-- measured, so there is no natural height to fit.
+local DEFAULT_BOTTOM_ROWS = 10
 
 -- Auto-size the code column to the MINIMUM width that fits the fastfetch splash
 -- without wrapping (the bottom terminal sits under the code view, so that's the
@@ -223,10 +245,18 @@ local FLOWERFETCH = vim.fn.expand('$HOME/.config/fastfetch/flowerfetch.sh')
 -- only THEN send the splash to the bottom terminal, so it renders at the final
 -- width and never wraps. Deterministic and async, so startup isn't blocked while
 -- fastfetch renders.
+--
+-- A splash that can't be measured (renderer missing, or it failed) must not
+-- take the layout down with it: everything below still runs with maxw/count
+-- at 0 -- the panes are sized, layout_state is recorded (the bottom collapse
+-- handle, :LayoutReset and the OS-resize restore all hang off it) and the
+-- splash step completes -- there is just no splash to fit or render.
 local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
-  vim.system({ 'bash', FLOWERFETCH }, { env = { COLUMNS = '1000' }, text = true }, vim.schedule_wrap(function(res)
+  local function fit(res)
     local maxw, count = 0, 0
-    for _, line in ipairs(vim.split(res.stdout or '', '\n', { trimempty = false })) do
+    -- A failed run's output is an error message, not a splash: don't measure it.
+    local out = res.code == 0 and res.stdout or ''
+    for _, line in ipairs(vim.split(out, '\n', { trimempty = false })) do
       -- Strip SGR colour codes, then measure display columns (handles the wide
       -- braille/box-drawing glyphs in the logo).
       local clean = line:gsub('\27%[[0-9;]*m', '')
@@ -235,7 +265,7 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
         maxw = math.max(maxw, vim.fn.strdisplaywidth(clean))
       end
     end
-    if count == 0 then return end
+    local measured = count > 0
 
     -- Width: Claude holds its fixed reading width (M.CLAUDE_WIDTH); the left
     -- area -- tree column + code column -- absorbs everything else (-1 for the
@@ -264,7 +294,7 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
     -- narrow for the splash the pane starts collapsed instead (above), and if
     -- it's expanded anyway the natural height beats a near-full-screen pane
     -- sized to the wrapped line count.
-    local bottom_height = math.max(3, math.min(vim.o.lines - 6, count + 2))
+    local bottom_height = math.max(3, math.min(vim.o.lines - 6, (measured and count or DEFAULT_BOTTOM_ROWS) + 2))
 
     -- Remember the startup sizes + windows so :LayoutReset can restore them, then
     -- apply them.
@@ -291,15 +321,25 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
     -- column's width >= maxw). When the pane starts collapsed the code column is
     -- narrower than the splash's natural width -- and expanding the handle only
     -- restores the pane's HEIGHT, never that width -- so fastfetch could only
-    -- ever render wrapped; skip it and just clear to the resting prompt.
+    -- ever render wrapped; skip it and just clear to the resting prompt. Same
+    -- when there was nothing to measure.
     if bottom_job then
-      local cmd = collapse_bottom and 'command clear\n' or 'command clear; fastfetch\n'
-      pcall(vim.api.nvim_chan_send, bottom_job, cmd)
+      local cmds = (collapse_bottom or not measured) and SPLASH_CLEAR or SPLASH_RENDER
+      pcall(vim.api.nvim_chan_send, bottom_job, table.concat(cmds, ENTER) .. ENTER)
     end
 
     -- Splash rendered: the last startup milestone is done.
     splash.complete('fastfetch')
-  end))
+  end
+
+  -- vim.system throws when the renderer isn't installed at all; that must not
+  -- abort build() halfway through, so fit without a measurement instead.
+  local opts = { env = { COLUMNS = '1000' }, text = true }
+  if not pcall(vim.system, SPLASH_MEASURE, opts, vim.schedule_wrap(fit)) then
+    vim.schedule(function()
+      fit({ code = -1 })
+    end)
+  end
 end
 
 -- Look for a `notes.md` at the base of the repo (git top-level, falling back to

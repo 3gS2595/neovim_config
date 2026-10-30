@@ -28,7 +28,11 @@ keymap.set('n', 'sv', ':vsplit<Return><C-w>w')
 -- mode too, via <C-\><C-n> to leave terminal-insert first, so it works from
 -- inside the Claude/shell terminals (most of the layout) -- not just file panes.
 -- This shadows the shell's Ctrl+L (clear) / Ctrl+H (backspace) inside terminals;
--- type `clear` / use Backspace there instead.
+-- type `clear` / use Backspace there instead -- except at the layout's edge,
+-- where there is no pane that way to move to, so in terminal-mode the key goes
+-- to the program instead of doing nothing. In the Claude pane (right edge, full
+-- height) that gives back Ctrl+J (newline), Ctrl+K (delete to end of line) and
+-- Ctrl+L (redraw).
 --
 -- The tree column is sandwiched by two 'portrait' scratch panes (baseline.portrait);
 -- those heads are never a useful focus target, so directional motion SKIPS them and
@@ -58,8 +62,14 @@ local function win_move(dir)
 end
 
 for _, dir in ipairs({ 'h', 'j', 'k', 'l' }) do
+  local ctrl = string.char(dir:byte() - 96)
   local move = function()
+    local start = api.nvim_get_current_win()
+    local term = vim.fn.mode() == 't'
     win_move(dir)
+    if term and api.nvim_get_current_win() == start then
+      pcall(api.nvim_chan_send, vim.b.terminal_job_id, ctrl)
+    end
   end
   -- Terminal mode is covered directly: win_move drives the jump with `:wincmd`
   -- (an Ex command, which runs fine from terminal-insert -- unlike the keystroke
@@ -73,8 +83,51 @@ end
 keymap.set('t', '<Esc>', [[<C-\><C-n>]])
 -- Shift+Esc feeds a real Esc to the terminal program instead (Claude's
 -- Esc-to-interrupt/back). Needs the kitty keyboard protocol to be distinct
--- from plain Esc -- kitty and Neovim >=0.10 both speak it.
-keymap.set('t', '<S-Esc>', '<Esc>')
+-- from plain Esc -- kitty and Neovim >=0.10 both speak it. Native Windows
+-- Neovim can't negotiate it (keys arrive through ConPTY, which flattens
+-- Shift+Esc to Esc, and likewise Ctrl+Tab / Ctrl+1..9 for baseline.panetabs),
+-- so there the terminal emulator has to send these keys as explicit CSI-u
+-- sequences -- e.g. WezTerm: SendString('\x1b[27;2u') on SHIFT+Escape.
+if vim.fn.has('win32') == 0 then
+  keymap.set('t', '<S-Esc>', '<Esc>')
+else
+  -- Windows: type these keys at the job as raw legacy bytes instead of letting
+  -- Neovim's terminal encode them. Claude asks for the kitty keyboard protocol
+  -- and Neovim's terminal honours that, switching Esc, Ctrl+<letter>,
+  -- Alt+<key> and Shift+Tab to CSI-u encodings -- which ConPTY's input side
+  -- silently drops, so none of them ever reach Claude (no Esc, no Shift+Tab
+  -- mode cycling, no Ctrl+O / Ctrl+R, no Alt+P ...). The legacy bytes do get
+  -- through, and are exactly what Neovim sends anyway to a program that never
+  -- asked for kitty keys -- bar Shift+Enter, whose legacy byte is a bare CR,
+  -- i.e. Enter: it types LF instead, which Claude takes as Ctrl+J (newline)
+  -- and PSReadLine as "insert a line", the newline-without-submitting that
+  -- Shift+Enter means there. (WezTerm has to send it as CSI-u for Neovim to
+  -- see <S-CR> at all; ~/.wezterm.lua does, while Neovim is in front.)
+  local raw = {
+    ['<S-Esc>'] = '\27',
+    ['<S-Tab>'] = '\27[Z',
+    ['<C-BS>'] = '\8',
+    ['<C-_>'] = '\31',
+    ['<S-CR>'] = '\n',
+    ['<C-CR>'] = '\r',
+    ['<M-CR>'] = '\27\r',
+    ['<M-BS>'] = '\27\127',
+  }
+  -- Ctrl+<letter>, minus the ones mapped for this config's own use in terminal
+  -- mode (h/j/k/l pane moves above, w/t in baseline.panetabs) and the ones
+  -- that ARE other keys (i = Tab, m = Enter).
+  for ch in ('abcdefgnopqrsuvxyz'):gmatch('.') do
+    raw['<C-' .. ch .. '>'] = string.char(ch:byte() - 96)
+  end
+  for ch in ('abcdefghijklmnopqrstuvwxyz0123456789'):gmatch('.') do
+    raw['<M-' .. ch .. '>'] = '\27' .. ch
+  end
+  for lhs, bytes in pairs(raw) do
+    keymap.set('t', lhs, function()
+      pcall(api.nvim_chan_send, vim.b.terminal_job_id, bytes)
+    end)
+  end
+end
 
 -- Resize window. On Alt+arrows, not <C-w>+arrows: <C-w> alone is the Chrome
 -- "close tab" shortcut (baseline.panetabs), and a <C-w><arrow> mapping would make

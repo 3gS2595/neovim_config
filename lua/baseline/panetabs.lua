@@ -77,9 +77,14 @@ end
 -- M.setup) here instead of mapping <LeftMouse> themselves -- two modules each
 -- mapping it globally clobber each other (last setup wins). Handlers run in
 -- ascending priority BEFORE the tab rows' own hit test; each gets the
--- getmousepos() table and returns true to consume the press (the router then
--- swallows the rest of that gesture too). Registered: baseline.sidebar's
--- collapse handles (10), baseline.portrait's playback button (20).
+-- getmousepos() table and the press key (<LeftMouse>, <2-LeftMouse>, ...,
+-- <C-LeftMouse>) and
+-- returns true to consume the press (the router then swallows the rest of that
+-- gesture too) -- or a {drag = fn, release = fn} table to consume it AND be
+-- handed the rest of the gesture, each callback getting that event's
+-- getmousepos(). Registered: baseline.sidebar's collapse handles (10),
+-- baseline.portrait's playback button (20), baseline.termselect's Claude-pane
+-- selection (30).
 local click_regions = {}
 
 function M.register_click_region(name, priority, fn)
@@ -927,6 +932,8 @@ function M.setup()
   --    already get on the tab-tops row directly above it. {win, row} = the
   --    grabbed pane plus the last mouse screen row handled, so a wiggle within
   --    one cell schedules nothing.
+  -- A click region that returns a handler table arms a third kind,
+  -- kind='region', which just forwards the drag/release to it.
   local swallowed = false
   local drag = nil
   local function route(key)
@@ -934,10 +941,15 @@ function M.setup()
     drag = nil
     -- Registered regions first (they may hit-test by raw screen coordinate,
     -- like the sidebar handles sitting on separator columns, so they get the
-    -- press before any winid-based region). A truthy return consumes it.
+    -- press before any winid-based region). A truthy return consumes it; a
+    -- table return also takes over the drag/release that follow.
     for _, r in ipairs(click_regions) do
-      if r.fn(mp) then
+      local hit = r.fn(mp, key)
+      if hit then
         swallowed = true
+        if type(hit) == 'table' then
+          drag = { kind = 'region', drag = hit.drag, release = hit.release }
+        end
         return ''
       end
     end
@@ -985,17 +997,25 @@ function M.setup()
     end
     return key
   end
-  for _, key in ipairs({ '<LeftMouse>', '<2-LeftMouse>', '<3-LeftMouse>', '<4-LeftMouse>' }) do
+  for _, key in ipairs({ '<LeftMouse>', '<2-LeftMouse>', '<3-LeftMouse>', '<4-LeftMouse>', '<C-LeftMouse>' }) do
     vim.keymap.set({ 'n', 'i', 'v', 't' }, key, function()
       return route(key)
     end, { expr = true, desc = 'Left-click router (portrait / pane tabs / Claude)' })
   end
-  vim.keymap.set({ 'n', 'i', 'v', 't' }, '<LeftDrag>', function()
+  -- The drag and release that follow a multi-click carry its count too
+  -- (<2-LeftDrag>, <2-LeftRelease>, ...), and those after a Ctrl+click its
+  -- modifier, so each handler is mapped under every variant: otherwise the
+  -- rest of a swallowed double-click or Ctrl+click would leak through.
+  local function on_drag(key)
     if not swallowed then
-      return '<LeftDrag>'
+      return key
     end
     local mp = vim.fn.getmousepos()
-    if drag and drag.kind == 'reorder' then
+    if drag and drag.kind == 'region' then
+      if drag.drag then
+        drag.drag(mp)
+      end
+    elseif drag and drag.kind == 'reorder' then
       -- Track by ABSOLUTE screen column, not the window under the mouse: once a
       -- tab is grabbed, only horizontal position matters, so you can slide it
       -- while the pointer wanders off the tab row (into the pane body, above it,
@@ -1041,8 +1061,11 @@ function M.setup()
       end)
     end
     return ''
-  end, { expr = true, desc = 'Swallow drags: tab body reorders, empty row resizes' })
-  vim.keymap.set({ 'n', 'i', 'v', 't' }, '<LeftRelease>', function()
+  end
+  local function on_release(key)
+    if drag and drag.kind == 'region' and drag.release then
+      drag.release(vim.fn.getmousepos())
+    end
     drag = nil
     if grabbed then
       -- Drop the tab: it reverts to the normal active/inactive colour. Repaint
@@ -1054,8 +1077,17 @@ function M.setup()
       swallowed = false
       return ''
     end
-    return '<LeftRelease>'
-  end, { expr = true, desc = 'Swallow releases of consumed clicks' })
+    return key
+  end
+  for _, n in ipairs({ '', '2-', '3-', '4-', 'C-' }) do
+    local dkey, rkey = '<' .. n .. 'LeftDrag>', '<' .. n .. 'LeftRelease>'
+    vim.keymap.set({ 'n', 'i', 'v', 't' }, dkey, function()
+      return on_drag(dkey)
+    end, { expr = true, desc = 'Swallow drags: tab body reorders, empty row resizes' })
+    vim.keymap.set({ 'n', 'i', 'v', 't' }, rkey, function()
+      return on_release(rkey)
+    end, { expr = true, desc = 'Swallow releases of consumed clicks' })
+  end
 
   vim.keymap.set('n', '<leader>bd', function()
     local w = vim.api.nvim_get_current_win()

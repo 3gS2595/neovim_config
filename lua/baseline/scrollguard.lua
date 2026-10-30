@@ -10,9 +10,19 @@
 -- is processed, so it lands on the live program instead of the scrollback. Once
 -- scrolling stops (debounce), return focus/mode to wherever they were.
 --
--- Whole thing is pure Neovim/Lua -- no OS-specific hooks -- since "the Claude
--- pane" is just a terminal-buffer window inside this one process, not an
--- external terminal-multiplexer pane.
+-- Whole thing is pure Neovim/Lua, since "the Claude pane" is just a
+-- terminal-buffer window inside this one process, not an external
+-- terminal-multiplexer pane.
+--
+-- One platform can't take that path at all. On Windows 10, the ConPTY that
+-- Neovim's :terminal runs its job on keeps a program's mouse-mode request to
+-- itself and swallows mouse reports written to its input. Neovim therefore
+-- never learns Claude wants the wheel, and has no way to hand it a tick: a
+-- "forwarded" one just pages the (empty) alternate-screen scrollback and drops
+-- the pane out of terminal-mode. Keys do get through, so there the wheel is
+-- translated into Claude's own scroll keys and typed at its job directly -- no
+-- focus or mode change needed. (Windows 11's ConPTY passes mouse mode through,
+-- so it takes the normal path.)
 
 local M = {}
 
@@ -20,6 +30,58 @@ local api = vim.api
 local uv = vim.uv
 
 local DEBOUNCE_MS = 300
+
+local function wheel_needs_keys()
+  if vim.fn.has('win32') == 0 then
+    return false
+  end
+  local build = tonumber((uv.os_uname().release or ''):match('^%d+%.%d+%.(%d+)'))
+  return build ~= nil and build < 22000
+end
+
+local KEY_SCROLL = wheel_needs_keys()
+
+-- Exposed for baseline.termselect, which stands in for Claude's mouse
+-- selection on the same platform.
+M.mouse_blocked = KEY_SCROLL
+
+-- Claude's fullscreen renderer scrolls by LINE only on the wheel itself (its
+-- scroll:lineUp / scroll:lineDown actions have no default key), but
+-- ~/.claude/keybindings.json can bind those actions to keys. True when it
+-- binds them to Ctrl+Shift+Up / Ctrl+Shift+Down -- the chord typed below.
+local function line_keys_bound()
+  local f = io.open(vim.fn.expand('~/.claude/keybindings.json'), 'r')
+  if not f then
+    return false
+  end
+  local text = f:read('*a')
+  f:close()
+  return text:find('"ctrl%+shift%+up"%s*:%s*"scroll:lineUp"') ~= nil
+    and text:find('"ctrl%+shift%+down"%s*:%s*"scroll:lineDown"') ~= nil
+end
+
+-- What one wheel tick types at Claude, and the minimum gap between ticks.
+-- With the line bindings in place: Ctrl+Shift+Up/Down, a few lines per tick,
+-- every tick -- the same feel as a real wheel. Without them: PageUp/PageDown,
+-- which are always bound but move half a screen, so a fast spin or touchpad
+-- flick (dozens of ticks) is rate-limited. Horizontal ticks have no key
+-- equivalent and are dropped either way.
+local LINES_PER_TICK = 3
+local SCROLL_KEYS, KEY_INTERVAL_MS
+if KEY_SCROLL and line_keys_bound() then
+  SCROLL_KEYS = {
+    ['<ScrollWheelUp>'] = ('\27[1;6A'):rep(LINES_PER_TICK),
+    ['<ScrollWheelDown>'] = ('\27[1;6B'):rep(LINES_PER_TICK),
+  }
+  KEY_INTERVAL_MS = 0
+else
+  SCROLL_KEYS = {
+    ['<ScrollWheelUp>'] = '\27[5~',
+    ['<ScrollWheelDown>'] = '\27[6~',
+  }
+  KEY_INTERVAL_MS = 60
+end
+local last_key = 0
 
 local state = nil -- {win, mode, cwin} saved prior focus/mode, while a redirect is active
 local timer = nil
@@ -97,6 +159,19 @@ local function on_scroll(key)
   local mp = vim.fn.getmousepos()
   if mp.winid ~= cwin then
     return key
+  end
+
+  if KEY_SCROLL then
+    local seq = SCROLL_KEYS[key]
+    local now = uv.now()
+    if seq and now - last_key >= KEY_INTERVAL_MS then
+      last_key = now
+      local job = vim.b[api.nvim_win_get_buf(cwin)].terminal_job_id
+      if job then
+        pcall(api.nvim_chan_send, job, seq)
+      end
+    end
+    return '' -- swallow: the native tick would only knock the pane out of terminal-mode
   end
 
   arm_timer()
