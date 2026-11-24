@@ -1,7 +1,9 @@
 -- One shared answer to "what kind of window is this?". These checks used to be
 -- scattered -- filetype string compares in maps/winbar, `banner_edge` win-var
 -- probes in sidebar/statusline/winbar, and three separate implementations of
--- "find the code view" -- each phrased slightly differently. A LEAF module
+-- "find the code view" -- each phrased slightly differently. "Find the Claude
+-- pane" lives here too (scrollguard, termselect, termpaste and sidebar all need
+-- it). A LEAF module
 -- (requires nothing from baseline), so anything may use it.
 
 local api = vim.api
@@ -44,6 +46,22 @@ function M.code_win()
     end
   end
   return best
+end
+
+-- The Claude pane: the right-hand terminal window baseline.layout builds, or
+-- nil. Found by the window-local tag layout sets when it creates the pane, NOT
+-- inferred from the buffer name: layout spawns a plain shell and TYPES the
+-- claude command into it afterwards, so the terminal buffer's name is
+-- permanently "...:/bin/zsh" (or whatever $SHELL is) -- it never contains
+-- "claude".
+function M.claude_win()
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local ok, tagged = pcall(api.nvim_win_get_var, w, 'is_claude_pane')
+    if ok and tagged then
+      return w
+    end
+  end
+  return nil
 end
 
 return M

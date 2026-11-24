@@ -13,8 +13,15 @@
 --     beside it). Eases that pane's HEIGHT down to 0 and then CLOSES the window
 --     (the terminal BUFFER + job stay alive); the code view absorbs the freed
 --     rows. Expanding re-splits it below the code view and eases it back open.
+--   * CODE handle -- on the heart line at the LEFT of the Claude pane, and only
+--     while the tree column is collapsed (the two nest: the tree folds away
+--     first, then the code column). Eases the code column's WIDTH down to 0 and
+--     then CLOSES every window in it -- the code view, its terminal, any split
+--     of your own; buffers and jobs stay alive -- so the Claude terminal is the
+--     only pane left. Expanding re-splits the code view off the Claude pane,
+--     eases it back open, and brings the terminal back if it was open.
 --
--- Both are eased with an easeInOutCubic size sweep on a ~60fps uv timer, so
+-- All are eased with an easeInOutCubic size sweep on a ~60fps uv timer, so
 -- open/close reads as one fluid slide. As the tree column narrows, baseline.portrait's
 -- own WinResized handler re-crops the head into the shrinking box for free; the head
 -- is dropped (portrait.set_hidden) just before its window closes.
@@ -40,6 +47,8 @@ local layout_hooks = {
   splash_win = function() return nil end, -- the bottom terminal window, or nil
   set_tree_collapsed = function(_) end,
   set_bottom_collapsed = function(_) end,
+  bottom_opened = function() end, -- the bottom terminal finished easing open
+  set_code_collapsed = function(_) end,
   set_treecol = function(_) end, -- new tree-column window after a rebuild
   set_bottom = function(_) end, -- new bottom terminal window after a re-split
 }
@@ -50,8 +59,9 @@ function M.wire(hooks)
   end
 end
 
--- Arrow glyphs come from theme.glyphs (tree_close/tree_open/bottom_close/
--- bottom_open); the arrow colour is theme.palette.gold (panetabs' grab gold).
+-- Arrow glyphs come from theme.glyphs (tree_close/tree_open, bottom_close/
+-- bottom_open, code_close/code_open); the arrow colour is theme.palette.gold
+-- (panetabs' grab gold).
 M.config = {
   collapsed_size = 0, -- fully gone: only the separator + handle remain
   duration = 220, -- ms for the open/close sweep
@@ -66,6 +76,9 @@ M.config = {
 local panels = {
   tree = { collapsed = false, saved = nil, anim = { timer = nil, active = false }, rect = nil },
   bottom = { collapsed = false, saved = nil, anim = { timer = nil, active = false }, rect = nil },
+  -- `saved` here is the CLAUDE pane's width to give back on expand (the code
+  -- column absorbs the rest, like at startup), not the column's own width.
+  code = { collapsed = false, saved = nil, anim = { timer = nil, active = false }, rect = nil },
 }
 
 -- Zero-collapse plumbing -----------------------------------------------------
@@ -73,7 +86,7 @@ local panels = {
 -- A window can only shrink to 0 cells while winminwidth/winminheight are 0 AND it
 -- is not the current window (both are Neovim rules). We relax the minimums only
 -- while a panel is collapsed or animating, and restore the captured defaults once
--- both panels are fully open again, so the rest of the session keeps normal
+-- every panel is fully open again, so the rest of the session keeps normal
 -- minimum window sizes.
 local saved_winmin = { w = 1, h = 1 }
 
@@ -83,12 +96,14 @@ local function relax_winmin()
 end
 
 local function sync_winmin()
-  if panels.tree.collapsed or panels.bottom.collapsed or panels.tree.anim.active or panels.bottom.anim.active then
-    relax_winmin()
-  else
-    vim.o.winminwidth = saved_winmin.w
-    vim.o.winminheight = saved_winmin.h
+  for _, p in pairs(panels) do
+    if p.collapsed or p.anim.active then
+      relax_winmin()
+      return
+    end
   end
+  vim.o.winminwidth = saved_winmin.w
+  vim.o.winminheight = saved_winmin.h
 end
 
 -- Move focus off `wins` (the pane about to collapse) to a normal content window
@@ -171,6 +186,37 @@ local function bottom_pane()
   }
 end
 
+-- The Claude pane (the right-hand terminal column baseline.layout builds), or
+-- nil when the custom layout was never built. Rows include the winbar.
+local function claude_pane()
+  local win = panes.claude_win()
+  if not win then
+    return nil
+  end
+  local pos = api.nvim_win_get_position(win)
+  local has_winbar = api.nvim_get_option_value('winbar', { win = win }) ~= ''
+  return {
+    win = win,
+    top = pos[1],
+    left = pos[2],
+    width = api.nvim_win_get_width(win),
+    rows = api.nvim_win_get_height(win) + (has_winbar and 1 or 0),
+  }
+end
+
+-- Every real window other than the Claude pane -- what has to go for Claude to
+-- be the only pane. With the tree column collapsed that is the code column: the
+-- code view, its terminal when open, and any split of your own.
+local function beside_claude(claude)
+  local wins = {}
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if w ~= claude and api.nvim_win_is_valid(w) and panes.is_content(w) then
+      wins[#wins + 1] = w
+    end
+  end
+  return wins
+end
+
 -- Handle rendering -----------------------------------------------------------
 
 local btn_pool = require('baseline.overlay').new('sidebar')
@@ -218,9 +264,12 @@ local function place_button(which, row, col, orient, glyph)
   })
 end
 
--- Repaint both handles from the current layout.
+-- Repaint every handle from the current layout. While the code column is
+-- collapsed the tree and terminal handles are withheld: both panels re-split
+-- off the code view, which isn't there -- the code handle brings it back first.
 local function paint_buttons()
   local overhead = require('baseline.banners').left_overhead()
+  local code_gone = panels.code.collapsed
   local c = column()
   if c then
     -- Vertical handle on the heart separator to the LEFT of the tree (the left
@@ -230,7 +279,7 @@ local function paint_buttons()
     local cy = math.floor((c.top + c.bottom) / 2)
     local row = math.max(c.top, math.min(cy - 1, c.bottom - 3))
     place_button('tree', row, col, 'v', panels.tree.collapsed and theme.glyphs.tree_open or theme.glyphs.tree_close)
-  elseif panels.tree.collapsed then
+  elseif panels.tree.collapsed and not code_gone then
     -- Fully collapsed (windows closed): the column is gone, so anchor the handle to
     -- the single separator now left of the code view.
     local cw = code_win()
@@ -258,7 +307,7 @@ local function paint_buttons()
     -- never moves the button.
     local col = math.max(0, b.left + math.floor(b.width / 2) - 1)
     place_button('bottom', brow, col, 'h', panels.bottom.collapsed and theme.glyphs.bottom_open or theme.glyphs.bottom_close)
-  elseif panels.bottom.collapsed then
+  elseif panels.bottom.collapsed and not code_gone then
     -- Terminal closed: drop the expand handle onto the statusline row (the very
     -- bottom), centred on the code column (where the terminal re-splits), so it
     -- sits where the open handle does.
@@ -274,6 +323,27 @@ local function paint_buttons()
   else
     close_button('bottom')
     panels.bottom.rect = nil
+  end
+
+  -- Vertical handle on the heart line at the Claude pane's LEFT, offered once
+  -- the tree column is out of the way: the separator between the code column
+  -- and Claude -- or, when that column is gone and Claude sits flush against
+  -- the frame, the left edge's heart column, where the tree handle was.
+  local cl = claude_pane()
+  if
+    cl
+    and panels.tree.collapsed
+    and not panels.tree.anim.active
+    and (code_gone or #beside_claude(cl.win) > 0)
+  then
+    local flush = cl.left <= overhead
+    local col = math.max(0, cl.left - (flush and overhead or 1))
+    local cy = cl.top + math.floor(cl.rows / 2)
+    local row = math.max(cl.top, math.min(cy - 1, cl.top + cl.rows - 3))
+    place_button('code', row, col, 'v', code_gone and theme.glyphs.code_open or theme.glyphs.code_close)
+  else
+    close_button('code')
+    panels.code.rect = nil
   end
 end
 
@@ -336,7 +406,8 @@ end
 
 local function toggle_tree()
   local p = panels.tree
-  if p.anim.active then
+  -- Not while the code column is folding or gone: the tree re-splits off it.
+  if p.anim.active or panels.code.anim.active or panels.code.collapsed then
     return
   end
   local portrait = require('baseline.portrait')
@@ -423,7 +494,8 @@ end
 -- dropped on collapse and restored on expand.
 local function toggle_bottom()
   local p = panels.bottom
-  if p.anim.active then
+  -- Not while the code column is folding or gone: the pane re-splits off it.
+  if p.anim.active or panels.code.anim.active or panels.code.collapsed then
     return
   end
   if not p.collapsed then
@@ -478,13 +550,15 @@ local function toggle_bottom()
       p.collapsed = false
       sync_winmin()
       frameclock.request('sidebar')
+      layout_hooks.bottom_opened()
     end)
   end
 end
 
--- Instant, animation-free collapse. baseline.layout calls this at startup when a
--- panel doesn't fit the screen (the splash would wrap, or the tree would squish
--- the code view), so the panel starts collapsed instead of squeezed. Same end
+-- Instant, animation-free collapse of the tree column or the bottom terminal.
+-- baseline.layout calls this at startup for the terminal (it starts collapsed)
+-- and for a tree column that doesn't fit the screen (it would squish the code
+-- view), so the panel starts collapsed instead of squeezed. Same end
 -- state as the toggles' collapse branches -- windows closed, handle showing the
 -- expand arrow -- just without the eased sweep. `saved_size` seeds what expanding
 -- from the handle restores (the tree width / terminal height in cells).
@@ -507,7 +581,7 @@ function M.collapse(which, saved_size)
     if tr then pcall(api.nvim_win_close, tr, true) end
     p.collapsed = true
     layout_hooks.set_tree_collapsed(true)
-  else
+  elseif which == 'bottom' then
     local b = bottom_pane()
     if not b then
       return
@@ -519,12 +593,175 @@ function M.collapse(which, saved_size)
     pcall(api.nvim_win_close, b.win, false) -- window gone; buffer/job stay
     p.collapsed = true
     layout_hooks.set_bottom_collapsed(true)
+  else
+    return -- the code column only collapses from its handle (toggle_code)
   end
   sync_winmin()
   frameclock.request('sidebar')
 end
 
--- Hit test a click (getmousepos result) against both handles. On a hit, schedule
+-- Toggle the code column: every window beside the Claude pane. Only offered
+-- once the tree column is collapsed, so this is the step from "code + Claude"
+-- to "Claude alone". Collapsing eases the code view's WIDTH to 0 -- the Claude
+-- pane takes the columns as they free up -- and then CLOSES every other window;
+-- expanding re-splits the code view off the Claude pane, re-shows its buffer
+-- where you left it, and eases it back open.
+--
+-- The sweep drives the CODE view's width, never the Claude pane's: with the
+-- code view at 0 columns, narrowing Claude directly hands the freed columns to
+-- the frame's right edge window instead of the code view.
+--
+-- The bottom terminal is closed up front rather than swept along: a terminal
+-- squeezed through 1-column widths gets its screen rewrapped to match, and its
+-- job is told about every step. It goes through M.collapse, so it is remembered
+-- and eases back in once the column is open again.
+local function toggle_code()
+  local p = panels.code
+  if p.anim.active or panels.tree.anim.active or panels.bottom.anim.active then
+    return
+  end
+  local cl = claude_pane()
+  if not cl then
+    return
+  end
+  local claude = cl.win
+  local follow = require('baseline.follow')
+  if not p.collapsed then
+    if not panels.tree.collapsed or #beside_claude(claude) == 0 then
+      return
+    end
+    -- What expanding brings back: the Claude pane's width, and the code view's
+    -- buffer, scroll position and role as the window Claude's edits replay in
+    -- (baseline.follow). Taken before the terminal below it closes -- that
+    -- grows the code view and would shift its topline.
+    local code = code_win()
+    if code == claude then
+      code = nil
+    end
+    local code_w = code and api.nvim_win_get_width(code)
+    p.saved = cl.width
+    p.buf, p.view, p.viewer = nil, nil, false
+    if code then
+      p.buf = api.nvim_win_get_buf(code)
+      p.view = api.nvim_win_call(code, vim.fn.winsaveview)
+      p.viewer = follow.detach(code)
+    end
+    p.reopen_bottom = bottom_pane() ~= nil
+    if p.reopen_bottom then
+      M.collapse('bottom')
+    end
+    -- Claude is about to be the only pane: land there, ready to type. (The
+    -- column can only reach 0 while none of its windows is current anyway.)
+    local cur = api.nvim_get_current_win()
+    if cur ~= claude and panes.is_content(cur) then
+      api.nvim_set_current_win(claude)
+      vim.cmd('startinsert')
+    end
+    layout_hooks.set_code_collapsed(true)
+    relax_winmin()
+    local function finish()
+      for _, w in ipairs(beside_claude(claude)) do
+        pcall(api.nvim_win_close, w, false) -- window gone; buffer/job stay
+      end
+      if code and api.nvim_win_is_valid(code) then
+        -- The code view refused to close (its buffer can't be hidden): give the
+        -- column its width back instead of leaving a 0-wide pane behind.
+        pcall(api.nvim_win_set_width, code, code_w)
+        if p.viewer then
+          follow.attach(code)
+        end
+        layout_hooks.set_code_collapsed(false)
+      else
+        p.collapsed = true
+      end
+      sync_winmin()
+      frameclock.request('sidebar')
+    end
+    -- Sweep the code view when it really is a column to Claude's left; any
+    -- other arrangement (a split of your own above or below Claude, say) has
+    -- no column to slide, so it just closes.
+    local anchor = code or beside_claude(claude)[1]
+    if not anchor or api.nvim_win_get_position(anchor)[2] + api.nvim_win_get_width(anchor) >= cl.left then
+      finish()
+      return
+    end
+    animate(p, api.nvim_win_get_width(anchor), 0, function(w)
+      if api.nvim_win_is_valid(anchor) then
+        pcall(api.nvim_win_set_width, anchor, w)
+      end
+    end, finish)
+  else
+    local buf = p.buf
+    if not (buf and api.nvim_buf_is_valid(buf)) then
+      buf = api.nvim_create_buf(true, false) -- wiped meanwhile: a blank file instead
+    end
+    relax_winmin()
+    -- Split the code view back off the Claude pane's left WITHOUT entering it
+    -- (you are most likely mid-sentence at Claude), 1 column wide so the Claude
+    -- terminal isn't cut to half its width for a frame. Squeeze it to 0 before
+    -- the first redraw, then ease open.
+    local ok, code = pcall(api.nvim_open_win, buf, false, { split = 'left', win = claude, width = 1 })
+    if not ok then
+      sync_winmin()
+      return
+    end
+    pcall(api.nvim_win_set_width, code, 0)
+    local function restore_view()
+      if p.view and api.nvim_win_is_valid(code) and api.nvim_win_get_buf(code) == p.buf then
+        pcall(api.nvim_win_call, code, function()
+          vim.fn.winrestview(p.view)
+        end)
+      end
+    end
+    restore_view()
+    if p.viewer then
+      follow.attach(code)
+    end
+    -- Claude goes back to the width it had and the code column absorbs the rest
+    -- (the startup rule), so an OS-window resize while collapsed lands in the
+    -- code view. Clamped so neither side reopens under 20 columns.
+    local full = api.nvim_win_get_width(claude)
+    local keep = math.min(p.saved or full, math.max(1, full - 20))
+    animate(p, 0, math.max(1, full - keep), function(w)
+      if api.nvim_win_is_valid(code) then
+        pcall(api.nvim_win_set_width, code, w)
+      end
+    end, function()
+      p.collapsed = false
+      layout_hooks.set_code_collapsed(false)
+      restore_view() -- again at full width, in case the 0-wide start shifted it
+      sync_winmin()
+      frameclock.request('sidebar')
+      if p.reopen_bottom then
+        -- toggle_bottom re-splits off the code view and leaves focus there;
+        -- hand it straight back, terminal-mode included.
+        local cur, term = api.nvim_get_current_win(), api.nvim_get_mode().mode == 't'
+        toggle_bottom()
+        if api.nvim_win_is_valid(cur) and api.nvim_get_current_win() ~= cur then
+          api.nvim_set_current_win(cur)
+          if term then
+            vim.cmd('startinsert')
+          end
+        end
+      end
+    end)
+  end
+end
+
+local toggles = { tree = toggle_tree, bottom = toggle_bottom, code = toggle_code }
+
+-- Toggle panel `which` ('tree' | 'bottom' | 'code') with its eased sweep, as a
+-- click on its handle does. A no-op when that handle isn't on offer (the code
+-- column while the tree is open; the tree or terminal while the code column is
+-- collapsed) or the panel is mid-sweep.
+function M.toggle(which)
+  local fn = toggles[which]
+  if fn then
+    fn()
+  end
+end
+
+-- Hit test a click (getmousepos result) against the handles. On a hit, schedule
 -- the matching toggle and return true so the router swallows the click.
 -- Registered as a click region on baseline.panetabs' router in M.setup.
 function M.click(mp)
@@ -538,7 +775,7 @@ function M.click(mp)
       and mp.screenrow >= r.row + 1
       and mp.screenrow <= r.row + r.height
     then
-      vim.schedule(key == 'tree' and toggle_tree or toggle_bottom)
+      vim.schedule(toggles[key])
       return true
     end
   end
@@ -561,7 +798,7 @@ function M.setup()
     frameclock.request('sidebar')
   end)
   -- Remember the session's window-minimums so sync_winmin can restore them once
-  -- both panels are open again (we drop them to 0 only while collapsed).
+  -- every panel is open again (we drop them to 0 only while collapsed).
   saved_winmin.w = vim.o.winminwidth
   saved_winmin.h = vim.o.winminheight
   frameclock.register('sidebar', function()

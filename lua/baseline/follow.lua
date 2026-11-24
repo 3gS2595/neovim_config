@@ -44,6 +44,7 @@ local state = {
   queue = {}, -- pending entries: { id = ..., path = ... }
   snap = {},
   dirty = nil,
+  detached = false, -- following, but the viewer window is closed for now (M.detach)
 }
 
 -- First line index where `old` and `new` differ (or the first appended line).
@@ -324,7 +325,7 @@ local function read_queue()
 end
 
 local function scan()
-  if not M.config.enabled then
+  if not M.config.enabled or state.detached then
     return
   end
   if not (state.win and vim.api.nvim_win_is_valid(state.win)) then
@@ -393,6 +394,7 @@ end
 function M.start(win)
   vim.o.autoread = true
   state.win = win
+  state.detached = false
   state.animating = false
   state.queue = {}
   state.snap = {}
@@ -430,6 +432,49 @@ function M.stop()
   state.animating = false
   state.queue = {}
   state.win = nil
+  state.detached = false
+end
+
+-- The viewer window is about to be closed on purpose (baseline.sidebar folding
+-- the code column away): keep following, with nowhere to show it. Returns true
+-- when `win` was the viewer, in which case the caller hands the role to the
+-- replacement window with M.attach once there is one.
+--
+-- A replay caught mid-animation is committed first: the mirror buffer goes back
+-- to its on-disk contents while its window still exists, rather than staying
+-- hidden with half-typed scratch text and `modified` cleared.
+function M.detach(win)
+  if not (state.timer and state.win and state.win == win) then
+    return false
+  end
+  local dirty = state.dirty
+  stop_anim()
+  clear_dirty()
+  if dirty and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == dirty then
+    vim.api.nvim_win_call(win, function()
+      pcall(vim.cmd, 'edit!')
+    end)
+  end
+  state.animating = false
+  state.queue = {}
+  state.win = nil
+  state.detached = true
+  return true
+end
+
+-- Resume after M.detach with `win` as the viewer. Like turning playback back
+-- on, this fast-forwards past whatever was logged meanwhile: edits made while
+-- there was no viewer are not replayed as a backlog.
+function M.attach(win)
+  if not state.detached then
+    return
+  end
+  local ok, lines = pcall(vim.fn.readfile, state.queue_path)
+  state.queue_line = (ok and lines) and #lines or 0
+  state.queue = {}
+  state.win = win
+  state.detached = false
+  pcall(vim.api.nvim_set_option_value, 'cursorline', true, { win = win })
 end
 
 return M

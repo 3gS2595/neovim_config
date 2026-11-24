@@ -60,3 +60,4 @@ Options:
 
 ### Command Line & Notifications
 - Enhanced command line UI with [`noice.nvim`](https://github.com/folke/noice.nvim) plus dependencies [`nui.nvim`](https://github.com/MunifTanjim/nui.nvim) and [`nvim-notify`](https://github.com/rcarriga/nvim-notify).
+- Windows toast when a Claude session in an nvim terminal finishes or asks you something, but only when you aren't looking at it (`lua/baseline/claudenotify.lua`). It's driven by `scripts/claude_notify.mjs`, registered in `~/.claude/settings.json` as a hook on `Stop`, on `PreToolUse` for `AskUserQuestion|ExitPlanMode`, and on `Notification` for `permission_prompt|elicitation_dialog|elicitation_url_dialog`.

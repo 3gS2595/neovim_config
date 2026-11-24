@@ -26,8 +26,11 @@ end
 
 -- Wait for the deferred layout build + async fastfetch fit to settle.
 vim.defer_fn(function()
-  local splash_win = require('baseline.layout').splash_win()
-  t.check('layout built (splash_win set)', splash_win ~= nil and vim.api.nvim_win_is_valid(splash_win))
+  local layout = require('baseline.layout')
+  local splash_win = layout.splash_win()
+  t.check('layout built (splash_win set)', splash_win ~= nil)
+  -- The bottom terminal starts collapsed: layout keeps its handle, the window is closed.
+  t.check('bottom terminal starts collapsed', splash_win ~= nil and not vim.api.nvim_win_is_valid(splash_win))
   t.check('portrait column built (tree_win set)', require('baseline.portrait').tree_win() ~= nil)
 
   -- Force a banner redraw so the spy runs against the settled layout.
@@ -43,28 +46,42 @@ vim.defer_fn(function()
       'left_edge_from=' .. tostring(spy.left_edge_from)
     )
 
-    -- Sidebar -> layout wiring: collapse('bottom') resolves the pane through
-    -- the injected splash_win hook; if wire() never ran it would silently no-op.
-    local before = win_count()
-    require('baseline.sidebar').collapse('bottom', 9)
+    -- Sidebar -> layout wiring, both directions. Expanding the (startup-
+    -- collapsed) bottom pane re-splits it and reports the new window through
+    -- the injected set_bottom hook; collapse('bottom') then resolves the pane
+    -- through the injected splash_win hook. If wire() never ran, both would
+    -- silently no-op.
+    local closed = win_count()
+    require('baseline.sidebar').toggle('bottom')
     vim.defer_fn(function()
-      local after = win_count()
+      local before = win_count()
+      local reopened = layout.splash_win()
       t.check(
-        'sidebar.collapse(bottom) closed the pane via injected splash_win hook',
-        after == before - 1,
-        string.format('normal wins %d -> %d', before, after)
+        'sidebar.toggle(bottom) re-split the pane and re-pointed layout via injected set_bottom hook',
+        before == closed + 1 and reopened ~= nil and vim.api.nvim_win_is_valid(reopened),
+        string.format('normal wins %d -> %d', closed, before)
       )
 
-      require('baseline.sidebar').collapse('tree', 22)
+      require('baseline.sidebar').collapse('bottom', 9)
       vim.defer_fn(function()
-        local after2 = win_count()
+        local after = win_count()
         t.check(
-          'sidebar.collapse(tree) closed portrait+tree via portrait handles',
-          after2 == after - 2,
-          string.format('normal wins %d -> %d', after, after2)
+          'sidebar.collapse(bottom) closed the pane via injected splash_win hook',
+          after == before - 1,
+          string.format('normal wins %d -> %d', before, after)
         )
-        t.finish()
+
+        require('baseline.sidebar').collapse('tree', 22)
+        vim.defer_fn(function()
+          local after2 = win_count()
+          t.check(
+            'sidebar.collapse(tree) closed portrait+tree via portrait handles',
+            after2 == after - 2,
+            string.format('normal wins %d -> %d', after, after2)
+          )
+          t.finish()
+        end, 400)
       end, 400)
-    end, 400)
+    end, 600)
   end, 200)
 end, 3000)

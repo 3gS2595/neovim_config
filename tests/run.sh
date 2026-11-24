@@ -41,6 +41,7 @@ run_spec() {
 }
 
 run_spec layout_spec.lua
+run_spec sidebar_spec.lua
 run_spec fallback_spec.lua notes.md # the `nvim <file>` side-panel path
 run_spec theme_spec.lua
 run_spec overlay_spec.lua

@@ -23,6 +23,8 @@ M.glyphs = {
   tree_open = '▸', -- tree collapsed: click to expand
   bottom_close = '▾', -- terminal open: click to collapse (pane slides down)
   bottom_open = '▴', -- terminal collapsed: click to expand
+  code_close = '◂', -- code column open: click to collapse (Claude takes the screen)
+  code_open = '▸', -- code column collapsed: click to expand
 }
 
 M.palette = {

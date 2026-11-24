@@ -86,23 +86,10 @@ local last_key = 0
 local state = nil -- {win, mode, cwin} saved prior focus/mode, while a redirect is active
 local timer = nil
 
--- The Claude terminal window in the current tabpage, found by the window-local
--- tag baseline.layout sets when it creates the pane. NOT inferred from the
--- buffer name: open_terminal() spawns a plain shell and TYPES the claude
--- command into it afterwards, so the terminal buffer's name is permanently
--- "...:/bin/zsh" (or whatever $SHELL is) -- it never contains "claude".
-local function claude_win()
-  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-    local ok, tagged = pcall(api.nvim_win_get_var, win, 'is_claude_pane')
-    if ok and tagged then
-      return win
-    end
-  end
-  return nil
-end
-
--- Exposed so other modules (panetabs' click router) can single out the Claude
--- pane specifically, without duplicating the window-tag lookup.
+-- The Claude terminal window in the current tabpage (baseline.panes owns the
+-- window-tag lookup). Re-exported here because baseline.termselect and
+-- baseline.termpaste already reach the Claude pane through this module.
+local claude_win = require('baseline.panes').claude_win
 M.claude_win = claude_win
 
 local function stop_timer()

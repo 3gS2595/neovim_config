@@ -13,6 +13,12 @@
 --   |           |  code)    |           |
 --   +-----------+-----------+-----------+
 --
+-- The terminal under the code view starts COLLAPSED (M.START_BOTTOM_COLLAPSED):
+-- the code view opens at the column's full height, and the pane is one click
+-- on its handle away (its splash renders when it first opens). The handles
+-- (baseline.sidebar) can also fold the tree column and then the whole code
+-- column away, leaving Claude as the only pane.
+--
 -- Built on VimEnter, but only for a bare `nvim` (no file arguments) so it does
 -- not hijack `nvim <file>`, git commit editors, pagers, etc. When files are
 -- passed we fall back to opening the tree on the side (the previous behaviour).
@@ -36,6 +42,11 @@ M.CLAUDE_WIDTH = 80
 -- granting the tree column its fixed width must not squish the code view below
 -- this, or the tree starts collapsed and the code view takes the full left area.
 M.MIN_CODE_WIDTH = 80
+
+-- Whether the terminal under the code view starts collapsed to its handle.
+-- false brings back the old rule: open, unless the code column is too narrow
+-- for the splash to render in it without wrapping.
+M.START_BOTTOM_COLLAPSED = true
 
 -- Remembered window handles and the sizes computed at startup, so :LayoutReset can
 -- restore the startup proportions on demand. Populated by fit_layout_to_fastfetch.
@@ -65,6 +76,29 @@ end
 local bottom_collapsed = false
 function M.set_bottom_collapsed(v)
   bottom_collapsed = v and true or false
+end
+
+-- The splash render still owed to a bottom terminal that started collapsed: a
+-- function that types it, or nil when nothing is owed. See M.bottom_opened.
+local pending_splash = nil
+
+-- Called by baseline.sidebar each time the bottom terminal has finished easing
+-- open. The first time, that is the moment to render the splash a collapsed
+-- start held back (fit_layout_to_fastfetch explains why it can't go in sooner).
+function M.bottom_opened()
+  local render = pending_splash
+  pending_splash = nil
+  if render then
+    render()
+  end
+end
+
+-- Same, for the whole code column: while it is collapsed the Claude pane spans
+-- the screen, which is neither a width to restore on an OS-window resize
+-- (apply_sizes) nor a proportion to remember (snapshot_sizes).
+local code_collapsed = false
+function M.set_code_collapsed(v)
+  code_collapsed = v and true or false
 end
 
 -- baseline.sidebar re-creates the tree column window when it expands from a full
@@ -107,7 +141,7 @@ end
 local function snapshot_sizes()
   local s = layout_state
   if not s then return end
-  if vim.api.nvim_win_is_valid(s.claude) then
+  if vim.api.nvim_win_is_valid(s.claude) and not code_collapsed then
     s.claude_frac = vim.api.nvim_win_get_width(s.claude) / vim.o.columns
   end
   if s.treecol and vim.api.nvim_win_is_valid(s.treecol) and not tree_collapsed then
@@ -126,7 +160,9 @@ end
 local function apply_sizes()
   local s = layout_state
   if not s then return end
-  if vim.api.nvim_win_is_valid(s.claude) then
+  -- While the code column is collapsed Claude is the only pane: there is no
+  -- left area to share the width with, so leave it spanning the screen.
+  if vim.api.nvim_win_is_valid(s.claude) and not code_collapsed then
     -- A manual-drag snapshot takes precedence: Claude keeps its dragged SHARE of
     -- the screen (clamped so the left area keeps its 20-col minimum). Without
     -- one, the startup rule applies: Claude holds its fixed reading width and
@@ -279,22 +315,27 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
         and vim.api.nvim_win_get_width(treecol)
       or M.TREE_WIDTH
 
-    -- Panels that don't fit start COLLAPSED (their handles expand them on demand)
-    -- rather than squeezing the code view:
-    --  * tree column: collapsed when granting its fixed width would squish the
-    --    code column below MIN_CODE_WIDTH -- the code view takes the full left area.
-    --  * bottom terminal: collapsed when the code column comes out narrower than
-    --    the splash's natural width, so fastfetch would wrap.
+    -- Panels that start COLLAPSED (their handles expand them on demand):
+    --  * tree column: when granting its fixed width would squish the code
+    --    column below MIN_CODE_WIDTH -- the code view takes the full left area
+    --    rather than being squeezed.
+    --  * bottom terminal: by default (START_BOTTOM_COLLAPSED), and regardless
+    --    when the code column comes out narrower than the splash's natural
+    --    width, so fastfetch would wrap.
     local collapse_tree = (left_w - tree_w - 1) < M.MIN_CODE_WIDTH
     local term_w = math.max(1, collapse_tree and left_w or (left_w - tree_w - 1))
-    local collapse_bottom = term_w < maxw
+    local splash_fits = measured and term_w >= maxw
+    local collapse_bottom = M.START_BOTTOM_COLLAPSED or term_w < maxw
 
     -- Height of the bottom terminal: the splash's natural line count plus the
     -- resting prompt line. No wrap accounting: when the code column is too
-    -- narrow for the splash the pane starts collapsed instead (above), and if
-    -- it's expanded anyway the natural height beats a near-full-screen pane
-    -- sized to the wrapped line count.
+    -- narrow for the splash it isn't rendered at all (below), and the natural
+    -- height beats a near-full-screen pane sized to the wrapped line count.
     local bottom_height = math.max(3, math.min(vim.o.lines - 6, (measured and count or DEFAULT_BOTTOM_ROWS) + 2))
+
+    -- The bottom terminal's buffer, while its window is certainly still open
+    -- (the pane may be collapsed -- closed -- a few lines down).
+    local bottom_buf = vim.api.nvim_win_is_valid(bottom) and vim.api.nvim_win_get_buf(bottom) or nil
 
     -- Remember the startup sizes + windows so :LayoutReset can restore them, then
     -- apply them.
@@ -318,14 +359,41 @@ local function fit_layout_to_fastfetch(claude, bottom, bottom_job, treecol)
     end
 
     -- Render the splash into the bottom terminal (no wrap as long as the code
-    -- column's width >= maxw). When the pane starts collapsed the code column is
-    -- narrower than the splash's natural width -- and expanding the handle only
-    -- restores the pane's HEIGHT, never that width -- so fastfetch could only
-    -- ever render wrapped; skip it and just clear to the resting prompt. Same
-    -- when there was nothing to measure.
+    -- column's width >= maxw). When the code column is narrower than the
+    -- splash's natural width fastfetch could only ever render wrapped
+    -- (expanding the handle restores the pane's HEIGHT, never that width); skip
+    -- it and just clear to the resting prompt. Same when there was nothing to
+    -- measure.
+    --
+    -- A pane that starts collapsed is only cleared now, and gets its splash
+    -- when it is first OPENED (M.bottom_opened): the handle eases the pane up
+    -- from zero rows, and a terminal squeezed that small scrolls its screen
+    -- away -- through Windows' ConPTY it never comes back -- so a splash
+    -- rendered now would be gone by the time there was a pane to see it in.
+    -- Typing in that shell first (it is a tab in the Claude pane too) forfeits
+    -- the splash rather than have it clear your session later.
     if bottom_job then
-      local cmds = (collapse_bottom or not measured) and SPLASH_CLEAR or SPLASH_RENDER
-      pcall(vim.api.nvim_chan_send, bottom_job, table.concat(cmds, ENTER) .. ENTER)
+      local function type_in(cmds)
+        pcall(vim.api.nvim_chan_send, bottom_job, table.concat(cmds, ENTER) .. ENTER)
+      end
+      if not collapse_bottom then
+        type_in(splash_fits and SPLASH_RENDER or SPLASH_CLEAR)
+      else
+        type_in(SPLASH_CLEAR)
+        if splash_fits and bottom_buf then
+          pending_splash = function()
+            type_in(SPLASH_RENDER)
+          end
+          vim.api.nvim_create_autocmd('TermEnter', {
+            group = vim.api.nvim_create_augroup('StartupSplashPending', { clear = true }),
+            buffer = bottom_buf,
+            once = true,
+            callback = function()
+              pending_splash = nil
+            end,
+          })
+        end
+      end
     end
 
     -- Splash rendered: the last startup milestone is done.
@@ -458,6 +526,8 @@ function M.setup()
     splash_win = M.splash_win,
     set_tree_collapsed = M.set_tree_collapsed,
     set_bottom_collapsed = M.set_bottom_collapsed,
+    bottom_opened = M.bottom_opened,
+    set_code_collapsed = M.set_code_collapsed,
     set_treecol = M.set_treecol,
     set_bottom = M.set_bottom,
   })
